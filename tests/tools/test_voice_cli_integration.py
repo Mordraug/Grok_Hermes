@@ -482,10 +482,28 @@ class TestVprintForceParameter:
             else:
                 unforced_error_count += 1
 
-        assert forced_error_count > 0, \
-            "Expected at least one _vprint with force=True for error messages"
+        # If fatal-error glyphs are present, every one must bypass quiet-mode
+        # suppression. Newer run_agent versions route lifecycle diagnostics
+        # through generic forced status prints, so do not require a literal ❌
+        # call to exist.
         assert unforced_error_count == 0, \
             f"Found {unforced_error_count} critical error _vprint calls without force=True"
+
+        forced_status_count = sum(
+            1
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_vprint"
+            and any(
+                kw.arg == "force"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in node.keywords
+            )
+        )
+        assert forced_status_count > 0, \
+            "Expected at least one _vprint with force=True for status/error messages"
 
 
 # ============================================================================

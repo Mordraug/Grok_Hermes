@@ -51,15 +51,25 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
     lanes so the Telegram adapter can avoid the known-bad partial routes.
     """
     thread_id = getattr(source, "thread_id", None)
-    if thread_id is None:
-        return None
-    metadata = {"thread_id": thread_id}
-    if _platform_name(getattr(source, "platform", None)) == "telegram" and getattr(source, "chat_type", None) == "dm":
+    metadata = {}
+    business_connection_id = getattr(source, "business_connection_id", None)
+    if business_connection_id:
+        metadata["business_connection_id"] = str(business_connection_id)
+    if getattr(source, "external_safe_mode", False):
+        metadata["external_safe_mode"] = True
+        metadata["telegram_business_external_contact"] = True
+    if thread_id is not None:
+        metadata["thread_id"] = thread_id
+    if (
+        _platform_name(getattr(source, "platform", None)) == "telegram"
+        and getattr(source, "chat_type", None) == "dm"
+        and thread_id is not None
+    ):
         metadata["telegram_dm_topic_reply_fallback"] = True
         anchor = reply_to_message_id or getattr(source, "message_id", None)
         if anchor is not None:
             metadata["telegram_reply_to_message_id"] = str(anchor)
-    return metadata
+    return metadata or None
 
 
 def _reply_anchor_for_event(event) -> str | None:
