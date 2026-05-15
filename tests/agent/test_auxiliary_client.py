@@ -84,6 +84,74 @@ class TestNormalizeAuxProvider:
         assert _normalize_aux_provider("copilot-acp-agent") == "copilot-acp"
 
 
+class TestGeminiCliAuxiliaryProvider:
+    def test_explicit_google_gemini_cli_returns_cloudcode_client(self):
+        fake_client = MagicMock()
+        with patch(
+            "agent.gemini_cloudcode_adapter.GeminiCloudCodeClient",
+            return_value=fake_client,
+        ) as mock_client:
+            client, model = resolve_provider_client(
+                "google-gemini-cli",
+                model="gemini-3-flash-preview",
+            )
+
+        assert client is fake_client
+        assert model == "gemini-3-flash-preview"
+        mock_client.assert_called_once_with()
+
+
+class TestAsyncGeminiCachedWrapperCleanup:
+    """The async google-gemini-cli wrapper holds a sync client whose httpx.Client
+    pool must be closed when the cached entry is evicted or shut down."""
+
+    def _make_cached_async_gemini(self):
+        from agent.gemini_cloudcode_adapter import (
+            AsyncGeminiCloudCodeClient,
+            GeminiCloudCodeClient,
+        )
+
+        sync_client = GeminiCloudCodeClient()
+        async_client = AsyncGeminiCloudCodeClient(sync_client)
+        return async_client, sync_client
+
+    def test_stale_loop_eviction_closes_embedded_sync_client(self):
+        import agent.auxiliary_client as aux
+
+        async_client, sync_client = self._make_cached_async_gemini()
+        closed_loop = MagicMock()
+        closed_loop.is_closed.return_value = True
+
+        with aux._client_cache_lock:
+            aux._client_cache.clear()
+            aux._client_cache[("gemini-stale",)] = (
+                async_client, "gemini-3-flash-preview", closed_loop,
+            )
+        try:
+            aux.cleanup_stale_async_clients()
+        finally:
+            with aux._client_cache_lock:
+                aux._client_cache.clear()
+
+        assert sync_client.is_closed is True
+        assert sync_client._http.is_closed is True
+
+    def test_shutdown_closes_embedded_sync_client(self):
+        import agent.auxiliary_client as aux
+
+        async_client, sync_client = self._make_cached_async_gemini()
+        with aux._client_cache_lock:
+            aux._client_cache.clear()
+            aux._client_cache[("gemini-shutdown",)] = (
+                async_client, "gemini-3-flash-preview", None,
+            )
+
+        aux.shutdown_cached_clients()
+
+        assert sync_client.is_closed is True
+        assert sync_client._http.is_closed is True
+
+
 class TestReadCodexAccessToken:
     def test_valid_auth_store(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / "hermes"
