@@ -3670,6 +3670,21 @@ _PLATFORMS = [
              "help": "The App Secret (used for HMAC signing) from your Yuanbao IM Bot."},
         ],
     },
+    {
+        # Bespoke setup flow lives in ``hermes_cli.setup._setup_webhooks`` —
+        # ``_builtin_setup_fn`` dispatches on this key, so no ``vars`` schema
+        # is needed here.
+        "key": "webhook",
+        "label": "Webhook",
+        "emoji": "🔗",
+        "token_var": "WEBHOOK_ENABLED",
+        "setup_instructions": [
+            "1. Define webhook routes (per service) in config.yaml under platforms.webhook.extra.routes",
+            "2. Point your service (GitHub, GitLab, Stripe, etc.) at",
+            "   http://<your-server>:<WEBHOOK_PORT>/webhooks/<route-name>",
+            "3. Full guide: https://hermes-agent.nousresearch.com/docs/user-guide/messaging/webhooks/",
+        ],
+    },
 ]
 def _all_platforms() -> list[dict]:
     """Return the full list of platforms for setup menus.
@@ -3763,6 +3778,14 @@ def _platform_status(platform: dict) -> str:
             if session_file.exists():
                 return "configured + paired"
             return "enabled, not paired"
+        return "not configured"
+    if token_var == "WEBHOOK_ENABLED":
+        # Match gateway/config.py:1429 — the runtime only honors the platform
+        # when WEBHOOK_ENABLED parses truthy. Without this branch the picker
+        # would mark WEBHOOK_ENABLED=false as "configured" because the
+        # fallthrough below treats any non-empty value as truthy.
+        if val and val.strip().lower() in {"true", "1", "yes"}:
+            return "configured"
         return "not configured"
     if platform.get("key") == "signal":
         account = get_env_value("SIGNAL_ACCOUNT")
@@ -4736,6 +4759,12 @@ def _builtin_setup_fn(key: str):
         "matrix": _s._setup_matrix,
         "mattermost": _s._setup_mattermost,
         "bluebubbles": _s._setup_bluebubbles,
+        # ``webhook`` is the canonical key (matches ``Platform.WEBHOOK`` and the
+        # entry in ``_PLATFORMS``). ``webhooks`` is kept as a defensive alias —
+        # the platform key has historically been singular everywhere else, but
+        # leaving the plural in place costs nothing and avoids surprising any
+        # external caller that happens to use it.
+        "webhook": _s._setup_webhooks,
         "webhooks": _s._setup_webhooks,
         "signal": _setup_signal,
         "whatsapp": _setup_whatsapp,
