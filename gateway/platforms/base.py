@@ -3065,6 +3065,15 @@ class BasePlatformAdapter(ABC):
                 # typing task is already cancelled; if the parent task is also
                 # cancelling, let this message-processing task unwind now.
                 pass
+
+        typing_stopped_for_delivery = False
+
+        async def _stop_typing_before_delivery() -> None:
+            nonlocal typing_stopped_for_delivery
+            if typing_stopped_for_delivery:
+                return
+            typing_stopped_for_delivery = True
+            await _stop_typing_task()
         
         try:
             await self._run_processing_hook("on_processing_start", event)
@@ -3151,6 +3160,9 @@ class BasePlatformAdapter(ABC):
                             _tts_path = tts_data.get("file_path")
                     except Exception as tts_err:
                         logger.warning("[%s] Auto-TTS failed: %s", self.name, tts_err)
+
+                if _tts_path or text_content or images or media_files or local_files:
+                    await _stop_typing_before_delivery()
 
                 # Play TTS audio before text (voice-first experience)
                 if _tts_path and Path(_tts_path).exists():
