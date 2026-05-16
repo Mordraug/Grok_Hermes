@@ -2695,6 +2695,15 @@ def _(rid, params: dict) -> dict:
                 session_id=new_key,
                 role=msg.get("role", "user"),
                 content=msg.get("content"),
+                tool_name=msg.get("tool_name") or msg.get("name"),
+                tool_calls=msg.get("tool_calls"),
+                tool_call_id=msg.get("tool_call_id"),
+                finish_reason=msg.get("finish_reason"),
+                reasoning=msg.get("reasoning"),
+                reasoning_content=msg.get("reasoning_content"),
+                reasoning_details=msg.get("reasoning_details"),
+                codex_reasoning_items=msg.get("codex_reasoning_items"),
+                codex_message_items=msg.get("codex_message_items"),
             )
         db.set_session_title(new_key, title)
     except Exception as e:
