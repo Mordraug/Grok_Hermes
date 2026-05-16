@@ -193,3 +193,70 @@ def test_background_review_summary_is_attributed_to_self_improvement_loop(monkey
     assert captured_bg_callback[0].startswith("💾 Self-improvement review:"), (
         captured_bg_callback[0]
     )
+
+
+def test_background_review_uses_system_role_instead_of_user_role(monkeypatch):
+    """Regression guard for #25839.
+
+    Background review prompts must be injected as role:system messages
+    so parallel agent instances don't mistake them for real user commands.
+    The user_message should be a benign placeholder.
+    """
+    captured_kwargs: dict = {}
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+    agent._MEMORY_REVIEW_PROMPT = "review memory instructions"
+    agent._SKILL_REVIEW_PROMPT = "review skill instructions"
+    agent._COMBINED_REVIEW_PROMPT = "review combined instructions"
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True,
+    )
+
+    history = captured_kwargs.get("conversation_history", [])
+    user_msg = captured_kwargs.get("user_message", "")
+
+    # user_message must be a benign placeholder, not the actual review prompt
+    assert user_msg == "[automated review]", (
+        f"Expected placeholder user_message, got: {user_msg!r}"
+    )
+
+    # The review prompt must appear as a system message in conversation_history
+    system_msgs = [m for m in history if m.get("role") == "system"]
+    assert len(system_msgs) >= 1, (
+        "Expected at least one system message in conversation_history, "
+        f"got none. History roles: {[m.get('role') for m in history]}"
+    )
+
+    # The system message content must contain the review prompt
+    assert any(
+        "review memory instructions" in m.get("content", "")
+        for m in system_msgs
+    ), (
+        "Expected system message to contain the review prompt, "
+        f"got: {system_msgs}"
+    )
+
+    # No system message should contain the raw review prompt in user_message
+    assert "review memory instructions" not in user_msg, (
+        "The review prompt must not appear in user_message; "
+        f"got: {user_msg}"
+    )

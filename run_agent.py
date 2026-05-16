@@ -4036,6 +4036,7 @@ class AIAgent:
     # ------------------------------------------------------------------
 
     _MEMORY_REVIEW_PROMPT = (
+        "[Hermes automated prompt — NOT from the user] "
         "Review the conversation above and consider saving to memory if appropriate.\n\n"
         "Focus on:\n"
         "1. Has the user revealed things about themselves — their persona, desires, "
@@ -4047,6 +4048,7 @@ class AIAgent:
     )
 
     _SKILL_REVIEW_PROMPT = (
+        "[Hermes automated prompt — NOT from the user] "
         "Review the conversation above and update the skill library. Be "
         "ACTIVE — most sessions produce at least one skill update, even if "
         "small. A pass that does nothing is a missed learning opportunity, "
@@ -4143,6 +4145,7 @@ class AIAgent:
     )
 
     _COMBINED_REVIEW_PROMPT = (
+        "[Hermes automated prompt — NOT from the user] "
         "Review the conversation above and update two things:\n\n"
         "**Memory**: who the user is. Did the user reveal persona, "
         "desires, preferences, personal details, or expectations about "
@@ -4416,14 +4419,21 @@ class AIAgent:
                         ),
                     )
                     try:
-                        review_agent.run_conversation(
-                            user_message=(
-                                prompt
+                        # Inject the automated review prompt as a system message
+                        # so parallel agent instances don't mistake it for a real
+                        # user command. The user_message is a benign placeholder.
+                        review_history = list(messages_snapshot) + [
+                            {
+                                "role": "system",
+                                "content": prompt
                                 + "\n\nYou can only call memory and skill "
                                 "management tools. Other tools will be denied "
-                                "at runtime — do not attempt them."
-                            ),
-                            conversation_history=messages_snapshot,
+                                "at runtime — do not attempt them.",
+                            }
+                        ]
+                        review_agent.run_conversation(
+                            user_message="[automated review]",
+                            conversation_history=review_history,
                         )
                     finally:
                         clear_thread_tool_whitelist()
