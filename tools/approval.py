@@ -23,6 +23,36 @@ from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger(__name__)
 
+
+# ── Pending-approval hint for agent visibility (issue #14806) ───────────
+#
+# When a tool call blocks waiting for user approval (gateway mode), the
+# agent thread is frozen and the LLM has no signal that anything is
+# pending.  This callback bridge lets the approval module notify the
+# AIAgent instance so it can surface a "tool awaiting approval" hint
+# through the gateway status channel.
+#
+# The AIAgent registers its callback via set_approval_pending_callback()
+# during init.  The callback receives (command, description, elapsed_s).
+
+_approval_pending_callback = None
+
+
+def set_approval_pending_callback(cb):
+    """Register a callback invoked when a tool is blocked pending approval."""
+    global _approval_pending_callback
+    _approval_pending_callback = cb
+
+
+def _emit_approval_pending_hint(command: str, description: str, elapsed_s: int):
+    """Fire the one-shot pending-approval hint callback (never raises)."""
+    if _approval_pending_callback is None:
+        return
+    try:
+        _approval_pending_callback(command, description, elapsed_s)
+    except Exception:
+        logger.debug("approval pending hint callback error", exc_info=True)
+
 # Per-thread/per-task gateway session identity.
 # Gateway runs agent turns concurrently in executor threads, so reading a
 # process-global env var for session identity is racy. Keep env fallback for
@@ -983,8 +1013,11 @@ def check_dangerous_command(command: str, env_type: str,
             "command": command,
             "description": description,
             "message": (
-                f"⚠️ This command is potentially dangerous ({description}). "
-                f"Asking the user for approval.\n\n**Command:**\n```\n{command}\n```"
+                f"⏳ TOOL NOT EXECUTED: This command requires user approval "
+                f"({description}) but no approval callback is registered. "
+                f"The command has NOT run. Do NOT interpret this as empty results "
+                f"or a successful execution — the tool call was blocked before execution.\n\n"
+                f"**Command:**\n```\n{command}\n```"
             ),
         }
 
@@ -1256,6 +1289,12 @@ def check_all_command_guards(command: str, env_type: str,
             _deadline = _now + max(timeout, 0)
             _activity_state = {"last_touch": _now, "start": _now}
             resolved = False
+
+            # Emit a pending-approval hint to the agent so it knows a tool
+            # is blocked awaiting user action.  This prevents the LLM from
+            # misinterpreting a long wait as "no results".  See issue #14806.
+            _pending_hint_emitted = False
+
             while True:
                 _remaining = _deadline - time.monotonic()
                 if _remaining <= 0:
@@ -1270,6 +1309,18 @@ def check_all_command_guards(command: str, env_type: str,
                     touch_activity_if_due(
                         _activity_state, "waiting for user approval"
                     )
+
+                # Emit a one-shot pending-approval hint after the first
+                # poll cycle so the gateway/agent knows a tool is blocked.
+                if not _pending_hint_emitted:
+                    _pending_hint_emitted = True
+                    _elapsed = int(time.monotonic() - _activity_state["start"])
+                    try:
+                        from tools.approval import _emit_approval_pending_hint as _emit
+                    except ImportError:
+                        _emit = None
+                    if _emit:
+                        _emit(command, combined_desc, _elapsed)
 
             # Clean up this entry from the queue
             with _lock:
@@ -1336,7 +1387,11 @@ def check_all_command_guards(command: str, env_type: str,
             "command": command,
             "description": combined_desc,
             "message": (
-                f"⚠️ {combined_desc}. Asking the user for approval.\n\n**Command:**\n```\n{command}\n```"
+                f"⏳ TOOL NOT EXECUTED: Command requires user approval "
+                f"({combined_desc}) but no approval callback is registered. "
+                f"The command has NOT run. Do NOT interpret this as empty results "
+                f"or a successful execution — the tool call was blocked before execution.\n\n"
+                f"**Command:**\n```\n{command}\n```"
             ),
         }
 

@@ -132,6 +132,7 @@ from tools.terminal_tool import (
     _get_approval_callback,
     _get_sudo_password_callback,
 )
+from tools.approval import set_approval_pending_callback as _set_approval_pending_callback
 from tools.tool_result_storage import maybe_persist_tool_result, enforce_turn_budget
 from tools.interrupt import set_interrupt as _set_interrupt
 from tools.browser_tool import cleanup_browser
@@ -11109,6 +11110,21 @@ class AIAgent:
         # deadlocks against prompt_toolkit's raw terminal mode (#13617).
         _parent_approval_cb = _get_approval_callback()
         _parent_sudo_cb = _get_sudo_password_callback()
+
+        # Register a pending-approval hint callback so the approval
+        # module can notify this agent when a tool is blocked waiting
+        # for user approval.  The hint is emitted via _emit_status so
+        # both CLI and gateway users see it.  See issue #14806.
+        _agent_self = self
+        def _on_approval_pending(command, description, elapsed_s):
+            _agent_self._emit_status(
+                f"⏳ Tool awaiting approval ({elapsed_s}s): "
+                f"{description} — command: {command[:80]}"
+            )
+        try:
+            _set_approval_pending_callback(_on_approval_pending)
+        except Exception:
+            pass
 
         def _run_tool(index, tool_call, function_name, function_args):
             """Worker function executed in a thread."""

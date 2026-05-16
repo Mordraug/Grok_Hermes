@@ -1872,6 +1872,8 @@ def terminal_tool(
                         "command": approval.get("command", command),
                         "description": approval.get("description", "command flagged"),
                         "pattern_key": approval.get("pattern_key", ""),
+                        "pending_approval": True,
+                        "_hint": "This tool call has NOT executed. It is queued awaiting user approval. Do not treat the empty output as a result.",
                     }, ensure_ascii=False)
                 # Command was blocked
                 desc = approval.get("description", "command flagged")
