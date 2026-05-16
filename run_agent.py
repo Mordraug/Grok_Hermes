@@ -12374,6 +12374,16 @@ class AIAgent:
             and len(messages) > self.context_compressor.protect_first_n
                                 + self.context_compressor.protect_last_n + 1
         ):
+            if self._interrupt_requested:
+                return {
+                    "final_response": "",
+                    "messages": messages,
+                    "api_calls": 0,
+                    "interrupted": True,
+                    "interrupt_message": self._interrupt_message,
+                    "completed": False,
+                }
+
             # Include tool schema tokens — with many tools these can add
             # 20-30K+ tokens that the old sys+msg estimate missed entirely.
             _preflight_tokens = estimate_request_tokens_rough(
