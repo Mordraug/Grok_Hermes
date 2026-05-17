@@ -3970,6 +3970,13 @@ def _resolve_task_provider_model(
         cfg_model = str(task_config.get("model", "")).strip() or None
         cfg_base_url = str(task_config.get("base_url", "")).strip() or None
         cfg_api_key = str(task_config.get("api_key", "")).strip() or None
+        # Resolve key_env: prefix to the actual env var value, so that
+        # config entries like api_key: key_env:OPENROUTER_API_KEY work
+        # for all auxiliary tasks, not just the ones with dedicated
+        # AUXILIARY_* env var injection in cli.py / gateway/run.py.
+        if cfg_api_key and cfg_api_key.startswith("key_env:"):
+            _resolved_key = os.getenv(cfg_api_key[8:], "").strip() or None
+            cfg_api_key = _resolved_key
         cfg_api_mode = str(task_config.get("api_mode", "")).strip() or None
 
     resolved_model = model or cfg_model

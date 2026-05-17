@@ -582,11 +582,47 @@ def load_cli_config() -> Dict[str, Any]:
             "base_url": "AUXILIARY_WEB_EXTRACT_BASE_URL",
             "api_key": "AUXILIARY_WEB_EXTRACT_API_KEY",
         },
+        "compression": {
+            "provider": "AUXILIARY_COMPRESSION_PROVIDER",
+            "model": "AUXILIARY_COMPRESSION_MODEL",
+            "base_url": "AUXILIARY_COMPRESSION_BASE_URL",
+            "api_key": "AUXILIARY_COMPRESSION_API_KEY",
+        },
+        "session_search": {
+            "provider": "AUXILIARY_SESSION_SEARCH_PROVIDER",
+            "model": "AUXILIARY_SESSION_SEARCH_MODEL",
+            "base_url": "AUXILIARY_SESSION_SEARCH_BASE_URL",
+            "api_key": "AUXILIARY_SESSION_SEARCH_API_KEY",
+        },
+        "skills_hub": {
+            "provider": "AUXILIARY_SKILLS_HUB_PROVIDER",
+            "model": "AUXILIARY_SKILLS_HUB_MODEL",
+            "base_url": "AUXILIARY_SKILLS_HUB_BASE_URL",
+            "api_key": "AUXILIARY_SKILLS_HUB_API_KEY",
+        },
         "approval": {
             "provider": "AUXILIARY_APPROVAL_PROVIDER",
             "model": "AUXILIARY_APPROVAL_MODEL",
             "base_url": "AUXILIARY_APPROVAL_BASE_URL",
             "api_key": "AUXILIARY_APPROVAL_API_KEY",
+        },
+        "mcp": {
+            "provider": "AUXILIARY_MCP_PROVIDER",
+            "model": "AUXILIARY_MCP_MODEL",
+            "base_url": "AUXILIARY_MCP_BASE_URL",
+            "api_key": "AUXILIARY_MCP_API_KEY",
+        },
+        "title_generation": {
+            "provider": "AUXILIARY_TITLE_GENERATION_PROVIDER",
+            "model": "AUXILIARY_TITLE_GENERATION_MODEL",
+            "base_url": "AUXILIARY_TITLE_GENERATION_BASE_URL",
+            "api_key": "AUXILIARY_TITLE_GENERATION_API_KEY",
+        },
+        "curator": {
+            "provider": "AUXILIARY_CURATOR_PROVIDER",
+            "model": "AUXILIARY_CURATOR_MODEL",
+            "base_url": "AUXILIARY_CURATOR_BASE_URL",
+            "api_key": "AUXILIARY_CURATOR_API_KEY",
         },
     }
     
@@ -598,6 +634,11 @@ def load_cli_config() -> Dict[str, Any]:
         model = str(task_cfg.get("model", "")).strip()
         base_url = str(task_cfg.get("base_url", "")).strip()
         api_key = str(task_cfg.get("api_key", "")).strip()
+        # Resolve key_env: prefix to the actual env var value
+        if api_key.startswith("key_env:"):
+            resolved = os.getenv(api_key[8:], "").strip()
+            if resolved:
+                api_key = resolved
         if prov and prov != "auto":
             os.environ[env_map["provider"]] = prov
         if model:
