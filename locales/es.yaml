@@ -543,6 +543,9 @@ gateway:
   model_no_response: ⚠️ The model returned no response after processing tool results.
     This can happen with some models — try again or rephrase your question.
   still_working: ⏳ Still working... ({elapsed} min elapsed{status_detail})
+  status_elapsed: '{elapsed_min} min elapsed'
+  status_iteration: 'iteration {iteration}/{max_iter}'
+  status_running: 'running: {tool}'
   shutdown_notice: ⚠️ Gateway shutting down — Your current task will be interrupted.
   restart_notice: ⚠️ Gateway restarting — Your current task will be interrupted. Send any message after restart and I'll try to resume where you left off.
 run_agent:
