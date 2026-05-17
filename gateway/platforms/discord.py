@@ -4513,8 +4513,14 @@ class DiscordAdapter(BasePlatformAdapter):
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels_raw = os.getenv("DISCORD_NO_THREAD_CHANNELS", "")
             no_thread_channels = {ch.strip() for ch in no_thread_channels_raw.split(",") if ch.strip()}
-            skip_thread = bool(channel_ids & no_thread_channels) or is_free_channel
+            skip_thread = bool(channel_ids & no_thread_channels)
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
+            # free_response_skip_thread: when True, free-response channels also
+            # skip auto-thread creation. Default False so that auto_thread and
+            # free_response_channels are orthogonal (users can have both).
+            free_response_skip_thread = os.getenv("DISCORD_FREE_RESPONSE_SKIP_THREAD", "false").lower() in {"true", "1", "yes"}
+            if free_response_skip_thread:
+                skip_thread = skip_thread or is_free_channel
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
                 thread = await self._auto_create_thread(message)
