@@ -659,6 +659,7 @@ const sidebars: SidebarsConfig = {
         'guides/use-soul-with-hermes',
         'guides/use-voice-mode-with-hermes',
         'guides/build-a-hermes-plugin',
+        'guides/pentest-ops-layer',
         'guides/automate-with-cron',
         'guides/cron-script-only',
         'guides/automation-templates',
