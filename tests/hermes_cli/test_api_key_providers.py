@@ -1,6 +1,7 @@
 """Tests for API-key provider support (z.ai/GLM, Kimi, MiniMax, AI Gateway)."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -314,8 +315,15 @@ class TestResolveProvider:
         assert resolve_provider("auto") == "openrouter"
 
     def test_auto_does_not_select_copilot_from_github_token(self, monkeypatch):
+        for pconfig in PROVIDER_REGISTRY.values():
+            for env_var in pconfig.api_key_env_vars:
+                monkeypatch.delenv(env_var, raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.setenv("GITHUB_TOKEN", "gh-test-token")
-        with pytest.raises(AuthError, match="No inference provider configured"):
+        with patch("hermes_cli.auth._load_auth_store", return_value={}), \
+             patch("agent.bedrock_adapter.has_aws_credentials", return_value=False), \
+             pytest.raises(AuthError, match="No inference provider configured"):
             resolve_provider("auto")
 
 
