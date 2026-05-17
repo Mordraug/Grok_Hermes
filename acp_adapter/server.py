@@ -1319,12 +1319,17 @@ class HermesACPAgent(acp.Agent):
             previous_interactive = os.environ.get("HERMES_INTERACTIVE")
             os.environ["HERMES_INTERACTIVE"] = "1"
             try:
+                conversation_history = state.history
+                if getattr(state, "resumed_from_storage", False):
+                    from agent.resume_history import sanitize_resumed_conversation_history
+                    conversation_history = sanitize_resumed_conversation_history(state.history)
                 result = agent.run_conversation(
                     user_message=user_content,
-                    conversation_history=state.history,
+                    conversation_history=conversation_history,
                     task_id=session_id,
                     persist_user_message=user_text or "[Image attachment]",
                 )
+                state.resumed_from_storage = False
                 return result
             except Exception as e:
                 logger.exception("Agent error in session %s", session_id)
