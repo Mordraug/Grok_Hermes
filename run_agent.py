@@ -9869,9 +9869,21 @@ class AIAgent:
                     content[-1]["cache_control"] = {"type": "ephemeral"}
                 break
 
-    def _build_api_kwargs(self, api_messages: list) -> dict:
-        """Build the keyword arguments dict for the active API mode."""
+    def _build_api_kwargs(self, api_messages: list, allowed_tools: set[str] | None = None) -> dict:
+        """Build the keyword arguments dict for the active API mode.
+
+        If *allowed_tools* is provided (a set of tool function names), the
+        tool schema is filtered to include only those tools for this turn.
+        This supports the ``pre_llm_call`` hook's ``{"tools": [...]}``
+        mechanism for stage-level tool whitelisting (RFC #26524).
+        """
         tools_for_api = self.tools
+        if allowed_tools and tools_for_api:
+            tools_for_api = [
+                t for t in tools_for_api
+                if getattr(t, "function", None) is not None
+                and getattr(t.function, "name", None) in allowed_tools
+            ]
 
         if self.api_mode == "anthropic_messages":
             _transport = self._get_transport()
@@ -12469,6 +12481,7 @@ class AIAgent:
         #
         # All injected context is ephemeral (not persisted to session DB).
         _plugin_user_context = ""
+        self._pre_llm_allowed_tools = None  # Reset per-turn tool filter
         try:
             from hermes_cli.plugins import invoke_hook as _invoke_hook
             _pre_results = _invoke_hook(
@@ -12482,13 +12495,21 @@ class AIAgent:
                 sender_id=getattr(self, "_user_id", None) or "",
             )
             _ctx_parts: list[str] = []
+            _allowed_tools: set[str] | None = None
             for r in _pre_results:
-                if isinstance(r, dict) and r.get("context"):
-                    _ctx_parts.append(str(r["context"]))
+                if isinstance(r, dict):
+                    if r.get("context"):
+                        _ctx_parts.append(str(r["context"]))
+                    if "tools" in r and isinstance(r["tools"], list):
+                        if _allowed_tools is None:
+                            _allowed_tools = set()
+                        _allowed_tools.update(r["tools"])
                 elif isinstance(r, str) and r.strip():
                     _ctx_parts.append(r)
             if _ctx_parts:
                 _plugin_user_context = "\n\n".join(_ctx_parts)
+            if _allowed_tools is not None:
+                self._pre_llm_allowed_tools = _allowed_tools
         except Exception as exc:
             logger.warning("pre_llm_call hook failed: %s", exc)
 
@@ -12952,7 +12973,10 @@ class AIAgent:
 
                 try:
                     self._reset_stream_delivery_tracking()
-                    api_kwargs = self._build_api_kwargs(api_messages)
+                    api_kwargs = self._build_api_kwargs(
+                        api_messages,
+                        allowed_tools=getattr(self, "_pre_llm_allowed_tools", None),
+                    )
                     if self._force_ascii_payload:
                         _sanitize_structure_non_ascii(api_kwargs)
                     if self.api_mode == "codex_responses":
