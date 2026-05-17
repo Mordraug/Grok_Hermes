@@ -4229,6 +4229,94 @@ class TestSaveSessionLogAtomicWrite:
         assert call_args.kwargs["default"] is str
 
 
+class TestSaveSessionLogConversationHistory:
+    """Fix for #2229: JSON session export must include conversation_history
+    so that gateway-mode sessions don't lose tool_calls metadata."""
+
+    def test_includes_conversation_history_in_export(self, agent, tmp_path):
+        """When conversation_history is provided, the JSON export combines
+        history + new messages instead of only writing new messages."""
+        agent.session_log_file = tmp_path / "session.json"
+
+        history = [
+            {"role": "user", "content": "prev question"},
+            {"role": "assistant", "content": "prev answer",
+             "tool_calls": [{"id": "tc1", "function": {"name": "web_search",
+             "arguments": '{"q": "test"}'}}]},
+            {"role": "tool", "tool_call_id": "tc1", "content": "result"},
+        ]
+        new_messages = [
+            {"role": "user", "content": "follow-up"},
+            {"role": "assistant", "content": "follow-up answer"},
+        ]
+
+        agent._save_session_log(new_messages, conversation_history=history)
+
+        data = json.loads(agent.session_log_file.read_text())
+        # All 4 messages should be present (3 history + 2 new = 5, but
+        # the last history msg and first new msg are different objects)
+        assert data["message_count"] == 5
+        roles = [m["role"] for m in data["messages"]]
+        assert roles == ["user", "assistant", "tool", "user", "assistant"]
+
+    def test_deduplicates_overlapping_messages(self, agent, tmp_path):
+        """Messages appearing in both history and messages should not be
+        written twice (deduplicated by object identity)."""
+        agent.session_log_file = tmp_path / "session.json"
+
+        shared_msg = {"role": "user", "content": "shared"}
+        history = [shared_msg]
+        new_messages = [shared_msg, {"role": "assistant", "content": "reply"}]
+
+        agent._save_session_log(new_messages, conversation_history=history)
+
+        data = json.loads(agent.session_log_file.read_text())
+        # shared_msg appears in both but should only be written once
+        assert data["message_count"] == 2
+        assert len(data["messages"]) == 2
+
+    def test_without_history_writes_messages_only(self, agent, tmp_path):
+        """When no conversation_history is provided, behavior is unchanged."""
+        agent.session_log_file = tmp_path / "session.json"
+        messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+        ]
+
+        agent._save_session_log(messages)
+
+        data = json.loads(agent.session_log_file.read_text())
+        assert data["message_count"] == 2
+        assert data["messages"] == messages
+
+    def test_tool_calls_preserved_in_export(self, agent, tmp_path):
+        """Assistant messages with tool_calls but no content must still
+        appear in the JSON export with their tool_calls intact."""
+        agent.session_log_file = tmp_path / "session.json"
+
+        history = [
+            {"role": "user", "content": "search something"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "tc1", "function": {"name": "web_search",
+                 "arguments": '{"q": "hello"}'}}]},
+            {"role": "tool", "tool_call_id": "tc1", "content": "results"},
+        ]
+        new_messages = [
+            {"role": "assistant", "content": "here are the results"},
+        ]
+
+        agent._save_session_log(new_messages, conversation_history=history)
+
+        data = json.loads(agent.session_log_file.read_text())
+        assistant_msgs = [m for m in data["messages"] if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 2
+        # First assistant msg has tool_calls but no content
+        assert "tool_calls" in assistant_msgs[0]
+        assert assistant_msgs[0]["tool_calls"][0]["id"] == "tc1"
+        # Second has content
+        assert assistant_msgs[1]["content"] == "here are the results"
+
+
 # ===================================================================
 # Anthropic adapter integration fixes
 # ===================================================================
