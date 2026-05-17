@@ -1149,6 +1149,12 @@ class _StreamErrorEvent(Exception):
         }
 
 
+# ── Kanban integration constants ──────────────────────────────────────────
+KANBAN_COMPLETE_FUNC = "kanban_complete"
+KANBAN_BLOCK_FUNC = "kanban_block"
+KANBAN_TASK_ENV = "HERMES_KANBAN_TASK"
+
+
 class AIAgent:
     """
     AI Agent with tool calling capabilities.
@@ -15782,11 +15788,11 @@ class AIAgent:
             # protocol violation).  The agent loop strips tools before calling
             # _handle_max_iterations, so the model cannot call kanban_block
             # itself — we must do it on its behalf.
-            _kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+            _kanban_task = os.environ.get(KANBAN_TASK_ENV)
             if _kanban_task:
                 try:
                     handle_function_call(
-                        "kanban_block",
+                        KANBAN_BLOCK_FUNC,
                         {
                             "task_id": _kanban_task,
                             "reason": (
@@ -15813,6 +15819,33 @@ class AIAgent:
 
         # Determine if conversation completed successfully
         completed = final_response is not None and api_call_count < self.max_iterations
+
+        # If running as a kanban worker and the task completed normally
+        # (text response, not iteration exhaustion), mark the task as complete
+        # so the dispatcher does not count it as a protocol violation.
+        # The exhaustion path (kanban_block) is handled above in the
+        # _handle_max_iterations branch.
+        if completed:
+            kanban_task_id = os.environ.get(KANBAN_TASK_ENV)
+            if kanban_task_id:
+                try:
+                    handle_function_call(
+                        KANBAN_COMPLETE_FUNC,
+                        {
+                            "task_id": kanban_task_id,
+                        },
+                        task_id=effective_task_id,
+                    )
+                    logger.info(
+                        "kanban_complete called for task %s after normal completion",
+                        kanban_task_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to call kanban_complete for task %s",
+                        kanban_task_id,
+                        exc_info=True,
+                    )
 
         # Save trajectory if enabled.  ``user_message`` may be a multimodal
         # list of parts; the trajectory format wants a plain string.
