@@ -1977,6 +1977,33 @@ class AIAgent:
             _agent_cfg = _load_agent_config()
         except Exception:
             _agent_cfg = {}
+        _codex_runtime_config = _agent_cfg.get("codex_runtime", {}) if isinstance(_agent_cfg, dict) else {}
+        if not isinstance(_codex_runtime_config, dict):
+            _codex_runtime_config = {}
+        self.codex_runtime_enabled = cfg_get(_codex_runtime_config, "enabled", default=False) is True
+        _codex_runtime_mode = cfg_get(_codex_runtime_config, "mode", default="responses_only")
+        self.codex_runtime_mode = (
+            _codex_runtime_mode
+            if _codex_runtime_mode in {"responses_only", "app_server"}
+            else "responses_only"
+        )
+        _codex_runtime_allowlist = cfg_get(_codex_runtime_config, "allow_runtime_tools", default=[])
+        self.codex_runtime_allow_runtime_tools = [
+            tool_name
+            for tool_name in (_codex_runtime_allowlist if isinstance(_codex_runtime_allowlist, list) else [])
+            if isinstance(tool_name, str) and tool_name
+        ]
+        if (
+            self.api_mode == "codex_app_server"
+            and not (
+                self.codex_runtime_enabled is True
+                and self.codex_runtime_mode == "app_server"
+            )
+        ):
+            # Legacy/explicit codex_app_server must not bypass the
+            # authoritative codex_runtime gate. Fall back to the normal
+            # Hermes-owned Codex Responses loop for Codex/OpenAI providers.
+            self.api_mode = "codex_responses" if self.provider in {"openai", "openai-codex"} else "chat_completions"
         try:
             self._tool_guardrails = ToolCallGuardrailController(
                 ToolCallGuardrailConfig.from_mapping(

@@ -23,6 +23,13 @@ from hermes_cli.codex_runtime_plugin_migration import (
 
 # ---- per-server translation ----
 
+class TestHermesToolsMcpEntry:
+    def test_allowlist_is_written_to_env(self):
+        entry = _build_hermes_tools_mcp_entry(["web_search", "", "send_message"])
+
+        assert entry["env"]["HERMES_CODEX_RUNTIME_TOOLS"] == "web_search"
+
+
 class TestTranslateOneServer:
     def test_stdio_basic(self):
         cfg, skipped = _translate_one_server("filesystem", {
