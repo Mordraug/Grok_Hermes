@@ -1,0 +1,8 @@
+{
+  "label": "Шлюз сообщений",
+  "position": 3,
+  "link": {
+    "type": "doc",
+    "id": "user-guide/messaging/index"
+  }
+}

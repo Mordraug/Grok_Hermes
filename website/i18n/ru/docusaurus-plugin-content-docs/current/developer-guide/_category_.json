@@ -1,0 +1,8 @@
+{
+  "label": "Руководство разработчика",
+  "position": 3,
+  "link": {
+    "type": "generated-index",
+    "description": "Архитектура, инструменты, навыки и вклад в Hermes Agent."
+  }
+}
