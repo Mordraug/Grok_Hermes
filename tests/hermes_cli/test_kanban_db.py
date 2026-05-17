@@ -81,6 +81,55 @@ def test_workspace_kind_validation(kanban_home):
 
 
 # ---------------------------------------------------------------------------
+# Governance routing headers
+# ---------------------------------------------------------------------------
+
+def test_task_is_dispatchable_requires_allowed_approval_and_worker_execution():
+    body = (
+        "Tenant: ops\n"
+        "Approval: execute-safe\n"
+        "Execution: worker\n"
+        "\n"
+        "Do safe work."
+    )
+    assert kb.task_is_dispatchable(body, "ops") is True
+
+
+def test_task_is_dispatchable_blocks_approval_required_even_for_worker():
+    body = "Approval: approval-required\nExecution: worker\n\nNeeds restart."
+    assert kb.task_is_dispatchable(body, "ops") is False
+
+
+def test_task_is_dispatchable_blocks_self_and_hold_execution():
+    assert kb.task_is_dispatchable("Approval: execute-safe\nExecution: self\n", "ops") is False
+    assert kb.task_is_dispatchable("Approval: execute-safe\nExecution: hold\n", "ops") is False
+
+
+def test_task_is_dispatchable_assigned_execution_must_match_assignee():
+    body = "Approval: execute-safe\nExecution: assigned:ops\n"
+    assert kb.task_is_dispatchable(body, "ops") is True
+    assert kb.task_is_dispatchable(body, "codex-worker") is False
+
+
+def test_recompute_ready_leaves_non_dispatchable_child_in_todo(kanban_home):
+    body = "Approval: approval-required\nExecution: worker\n\nNeeds Cameron approval."
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child", body=body, assignee="ops", parents=[parent])
+        kb.complete_task(conn, parent, result="ok")
+        assert kb.get_task(conn, child).status == "todo"
+
+
+def test_claim_rejects_non_dispatchable_ready_task_defensively(kanban_home):
+    body = "Approval: blocked\nExecution: worker\n\nBlocked."
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="blocked but ready", body=body, assignee="ops")
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kb.claim_task(conn, tid, claimer="host:worker") is None
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+# ---------------------------------------------------------------------------
 # Links + dependency resolution
 # ---------------------------------------------------------------------------
 
@@ -277,7 +326,7 @@ def test_stale_claim_reclaim_event_records_diagnostic_payload(
         assert payload["host_local"] is True
 
 
-def test_max_runtime_uses_current_run_start_after_retry(kanban_home):
+def test_max_runtime_uses_current_run_start_after_retry(kanban_home, monkeypatch):
     """A retry should get a fresh max-runtime window.
 
     ``tasks.started_at`` intentionally records the first time the task ever
@@ -285,6 +334,7 @@ def test_max_runtime_uses_current_run_start_after_retry(kanban_home):
     ``task_runs.started_at`` row; otherwise every retry of an old task is
     immediately timed out again.
     """
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: True)
     with kb.connect() as conn:
         host = kb._claimer_id().split(":", 1)[0]
         t = kb.create_task(
@@ -366,6 +416,62 @@ def test_complete_records_result(kanban_home):
     assert task.status == "done"
     assert task.result == "done and dusted"
     assert task.completed_at is not None
+
+
+def test_worker_completion_requires_verification_evidence(kanban_home):
+    body = "Approval: execute-safe\nExecution: worker\n\nRun safe checks."
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="needs proof", body=body, assignee="ops")
+        claimed = kb.claim_task(conn, tid, claimer="host:ops")
+        assert claimed is not None and claimed.current_run_id is not None
+
+        with pytest.raises(kb.VerificationEvidenceError, match="verification evidence"):
+            kb.complete_task(
+                conn,
+                tid,
+                summary="Done, trust me.",
+                expected_run_id=claimed.current_run_id,
+            )
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+        events = kb.list_events(conn, tid)
+        assert events[-1].kind == "completion_blocked_weak_verification"
+
+
+def test_worker_completion_accepts_passed_verification_check(kanban_home):
+    body = "Approval: execute-safe\nExecution: assigned:ops\n\nRun safe checks."
+    metadata = {
+        "verification": {
+            "checks": [
+                {"name": "pytest tests/hermes_cli/test_kanban_db.py", "status": "passed"}
+            ]
+        }
+    }
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="proved", body=body, assignee="ops")
+        claimed = kb.claim_task(conn, tid, claimer="host:ops")
+        assert claimed is not None and claimed.current_run_id is not None
+
+        assert kb.complete_task(
+            conn,
+            tid,
+            summary="Done with verifier evidence.",
+            metadata=metadata,
+            expected_run_id=claimed.current_run_id,
+        )
+
+        task = kb.get_task(conn, tid)
+    assert task.status == "done"
+    assert task.completed_at is not None
+
+
+def test_manual_completion_can_record_weak_result_without_worker_gate(kanban_home):
+    body = "Approval: execute-safe\nExecution: worker\n\nOperator will close manually."
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="manual", body=body, assignee="ops")
+        assert kb.complete_task(conn, tid, summary="Manual operator close.")
+        assert kb.get_task(conn, tid).status == "done"
 
 
 def test_block_then_unblock(kanban_home):

@@ -81,7 +81,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, cast
 
 from toolsets import get_toolset_names
 
@@ -1823,22 +1823,91 @@ def _synthesize_ended_run(
 
 
 # ---------------------------------------------------------------------------
+# Governance routing headers
+# ---------------------------------------------------------------------------
+
+_HEADER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):\s*(.*?)\s*$")
+_EXECUTION_ALLOWED_RE = re.compile(r"^(self|worker|hold|assigned:[A-Za-z0-9_.-]+)$")
+_DISPATCHABLE_APPROVALS = {"observe", "propose", "execute-safe"}
+_NON_DISPATCHABLE_APPROVALS = {"approval-required", "blocked"}
+
+
+def _task_header_value(body: Optional[str], key: str) -> Optional[str]:
+    """Return a top-of-body metadata header value.
+
+    Stop parsing at the first non-header line so incidental later prose like
+    "Rollback:" in a doctor-rundown is not treated as routing metadata.
+    """
+    if not body:
+        return None
+    wanted = key.lower()
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            break
+        match = _HEADER_RE.match(line)
+        if not match:
+            break
+        if match.group(1).lower() == wanted:
+            value = match.group(2).strip()
+            return value or None
+    return None
+
+
+def task_execution_mode(body: Optional[str]) -> str:
+    """Return the task's Execution mode.
+
+    Missing/unknown values default to ``worker`` for backward compatibility
+    with older boards; new Cameron cards are expected to include an explicit
+    ``Execution: self|worker|assigned:<profile>|hold`` header.
+    """
+    value = (_task_header_value(body, "Execution") or "worker").strip()
+    if _EXECUTION_ALLOWED_RE.match(value):
+        return value
+    return "worker"
+
+
+def task_approval_mode(body: Optional[str]) -> str:
+    """Return the task's Approval mode, defaulting legacy cards to safe exec."""
+    return (_task_header_value(body, "Approval") or "execute-safe").strip().lower()
+
+
+def task_is_dispatchable(body: Optional[str], assignee: Optional[str]) -> bool:
+    """True iff dispatcher may promote/claim/spawn this task."""
+    approval = task_approval_mode(body)
+    if approval in _NON_DISPATCHABLE_APPROVALS:
+        return False
+    if approval not in _DISPATCHABLE_APPROVALS:
+        return False
+
+    execution = task_execution_mode(body)
+    if execution == "worker":
+        return True
+    if execution.startswith("assigned:"):
+        return bool(assignee) and execution.split(":", 1)[1] == assignee
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Dependency resolution (todo -> ready)
 # ---------------------------------------------------------------------------
 
 def recompute_ready(conn: sqlite3.Connection) -> int:
-    """Promote ``todo`` tasks to ``ready`` when all parents are ``done`` or ``archived``.
+    """Promote dispatchable ``todo`` tasks when all parents are done or archived.
 
-    Returns the number of tasks promoted.  Safe to call inside or outside
-    an existing transaction; it opens its own IMMEDIATE txn.
+    ``Execution:self``/``hold`` and approval-gated cards intentionally stay
+    non-ready even if dependencies are satisfied; they are journals/holds, not
+    worker queue items. Returns number promoted.
     """
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id FROM tasks WHERE status = 'todo'"
+            "SELECT id, body, assignee FROM tasks WHERE status = 'todo'"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
+            if not task_is_dispatchable(row["body"], row["assignee"]):
+                continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
                 "JOIN task_links l ON l.parent_id = t.id "
@@ -1905,9 +1974,11 @@ def claim_task(
         # it when the CAS resets the pointer below. No-op when the invariant
         # holds (the common case).
         stale = conn.execute(
-            "SELECT current_run_id FROM tasks WHERE id = ? AND status = 'ready'",
+            "SELECT current_run_id, body, assignee FROM tasks WHERE id = ? AND status = 'ready'",
             (task_id,),
         ).fetchone()
+        if stale and not task_is_dispatchable(stale["body"], stale["assignee"]):
+            return None
         if stale and stale["current_run_id"]:
             conn.execute(
                 """
@@ -2349,6 +2420,72 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+class VerificationEvidenceError(ValueError):
+    """Raised when an autonomous worker closes a task without hard proof."""
+
+    def __init__(self, task_id: str, reason: str):
+        self.task_id = task_id
+        self.reason = reason
+        super().__init__(
+            "completion blocked: verification evidence required for "
+            f"autonomous worker task {task_id}: {reason}. "
+            "Pass metadata={\"verification\": {\"checks\": "
+            "[{\"name\": \"pytest ...\", \"status\": \"passed\"}]}} "
+            "or keep the task open/blocked until it can be verified."
+        )
+
+
+def _verification_evidence_error(metadata: Optional[dict]) -> Optional[str]:
+    """Return a rejection reason when ``metadata.verification`` is weak.
+
+    Minimal accepted schema:
+    ``metadata["verification"]["checks"]`` is a non-empty list of dicts,
+    every dict has a name/command plus a passed-ish status (or
+    ``passed: true``). This is deliberately small: the gate verifies that
+    a worker performed at least one concrete check and says it passed;
+    richer evidence can ride alongside in the same metadata object.
+    """
+    if not isinstance(metadata, dict):
+        return "metadata must be an object with verification.checks"
+    verification = metadata.get("verification")
+    if not isinstance(verification, dict):
+        return "metadata.verification must be an object"
+    checks = verification.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return "metadata.verification.checks must be a non-empty list"
+
+    pass_values = {"pass", "passed", "success", "succeeded", "ok", "green"}
+    for idx, check in enumerate(checks, start=1):
+        if not isinstance(check, dict):
+            return f"verification check {idx} must be an object"
+        check_dict = cast(dict[str, Any], check)
+        label = str(check_dict.get("name") or check_dict.get("command") or "").strip()
+        if not label:
+            return f"verification check {idx} needs name or command"
+        status = str(check_dict.get("status") or "").strip().lower()
+        passed = check_dict.get("passed") is True or status in pass_values
+        if not passed:
+            return f"verification check {idx} is not marked passed"
+    return None
+
+
+def _completion_needs_verification(
+    conn: sqlite3.Connection,
+    task_id: str,
+    expected_run_id: Optional[int],
+) -> bool:
+    row = conn.execute(
+        "SELECT body, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    # If the caller has a stale/incorrect run token, let the normal CAS update
+    # return False. Do not mask stale-run protection behind evidence errors.
+    if expected_run_id is not None and row["current_run_id"] != expected_run_id:
+        return False
+    return task_is_dispatchable(row["body"], row["assignee"])
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -2415,6 +2552,41 @@ def complete_task(
             raise HallucinatedCardsError(phantom_cards, task_id)
     else:
         verified_cards = []
+
+    # Gate: autonomous dispatcher-owned worker completions need concrete
+    # verifier evidence before they can advance downstream dependencies.
+    # Manual/operator closes (no expected_run_id) remain possible so humans
+    # can override after reviewing context; workers can block instead of close
+    # when proof is impossible.
+    if expected_run_id is not None and _completion_needs_verification(
+        conn, task_id, expected_run_id
+    ):
+        evidence_error = _verification_evidence_error(metadata)
+        if evidence_error:
+            with write_txn(conn):
+                _append_event(
+                    conn,
+                    task_id,
+                    "completion_blocked_weak_verification",
+                    {
+                        "reason": evidence_error,
+                        "required_schema": {
+                            "metadata": {
+                                "verification": {
+                                    "checks": [
+                                        {"name": "pytest ...", "status": "passed"}
+                                    ]
+                                }
+                            }
+                        },
+                        "summary_preview": (
+                            (summary or result or "").strip().splitlines()[0][:200]
+                            if (summary or result)
+                            else None
+                        ),
+                    },
+                )
+            raise VerificationEvidenceError(task_id, evidence_error)
 
     with write_txn(conn):
         if expected_run_id is None:
@@ -3647,10 +3819,11 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     the warning still fires in degraded environments.
     """
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
+        "SELECT DISTINCT assignee, body FROM tasks "
         "WHERE status = 'ready' AND assignee IS NOT NULL "
         "    AND claim_lock IS NULL"
     ).fetchall()
+    rows = [row for row in rows if task_is_dispatchable(row["body"], row["assignee"])]
     if not rows:
         return False
     try:
@@ -3764,7 +3937,7 @@ def dispatch_once(
         )
 
     ready_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, body FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -3774,6 +3947,9 @@ def dispatch_once(
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
+            continue
+        if not task_is_dispatchable(row["body"], row["assignee"]):
+            result.skipped_nonspawnable.append(row["id"])
             continue
         # Skip ready tasks whose assignee is not a real Hermes profile.
         # `_default_spawn` invokes ``hermes -p <assignee>`` which fails
