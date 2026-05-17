@@ -54,11 +54,25 @@ class TestMaybeApplyCodexAppServerRuntime:
         )
         assert got == "chat_completions"
 
+    def test_codex_runtime_controls_app_server_authoritatively(self):
+        assert _maybe_apply_codex_app_server_runtime(
+            provider="openai",
+            api_mode="chat_completions",
+            model_cfg={"codex_runtime": {"enabled": True, "mode": "app_server"}, "openai_runtime": "codex_app_server"},
+        ) == "codex_app_server"
+
+    def test_legacy_openai_runtime_is_ignored_when_codex_runtime_disabled(self):
+        assert _maybe_apply_codex_app_server_runtime(
+            provider="openai",
+            api_mode="chat_completions",
+            model_cfg={"codex_runtime": {"enabled": False, "mode": "responses_only"}, "openai_runtime": "codex_app_server"},
+        ) == "chat_completions"
+
     def test_opt_in_rewrites_openai(self) -> None:
         got = _maybe_apply_codex_app_server_runtime(
             provider="openai",
             api_mode="chat_completions",
-            model_cfg={"openai_runtime": "codex_app_server"},
+            model_cfg={"codex_runtime": {"enabled": True, "mode": "app_server"}, "openai_runtime": "codex_app_server"},
         )
         assert got == "codex_app_server"
 
@@ -66,7 +80,7 @@ class TestMaybeApplyCodexAppServerRuntime:
         got = _maybe_apply_codex_app_server_runtime(
             provider="openai-codex",
             api_mode="codex_responses",
-            model_cfg={"openai_runtime": "codex_app_server"},
+            model_cfg={"codex_runtime": {"enabled": True, "mode": "app_server"}, "openai_runtime": "codex_app_server"},
         )
         assert got == "codex_app_server"
 
@@ -74,7 +88,7 @@ class TestMaybeApplyCodexAppServerRuntime:
         got = _maybe_apply_codex_app_server_runtime(
             provider="openai",
             api_mode="chat_completions",
-            model_cfg={"openai_runtime": "Codex_App_Server"},
+            model_cfg={"codex_runtime": {"enabled": True, "mode": "APP_SERVER"}, "openai_runtime": "Codex_App_Server"},
         )
         assert got == "codex_app_server"
 

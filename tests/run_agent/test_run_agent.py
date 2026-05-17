@@ -24,6 +24,110 @@ from agent.error_classifier import FailoverReason
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 
 
+class TestCodexRuntimeConfigGate:
+    def test_aiagent_defaults_codex_runtime_when_no_user_config(self, tmp_path):
+        with patch.dict("os.environ", {"HERMES_HOME": str(tmp_path)}):
+            with (
+                patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+                patch("run_agent.check_toolset_requirements", return_value={}),
+                patch("run_agent.OpenAI"),
+            ):
+                agent = AIAgent(
+                    api_key="test-key-1234567890",
+                    base_url="https://openrouter.ai/api/v1",
+                    quiet_mode=True,
+                    skip_context_files=True,
+                    skip_memory=True,
+                )
+
+        assert agent.codex_runtime_enabled is False
+        assert agent.codex_runtime_mode == "responses_only"
+        assert agent.codex_runtime_allow_runtime_tools == []
+
+    def test_aiagent_reads_codex_runtime_config_without_changing_api_mode(self, tmp_path):
+        custom_config = {
+            "codex_runtime": {
+                "enabled": True,
+                "mode": "app_server",
+                "allow_runtime_tools": ["terminal", "write_file"],
+            }
+        }
+        with patch.dict("os.environ", {"HERMES_HOME": str(tmp_path)}):
+            with (
+                patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+                patch("run_agent.check_toolset_requirements", return_value={}),
+                patch("hermes_cli.config.load_config", return_value=custom_config),
+                patch("run_agent.OpenAI"),
+            ):
+                agent = AIAgent(
+                    api_key="test-key-1234567890",
+                    base_url="https://openrouter.ai/api/v1",
+                    api_mode="codex_responses",
+                    quiet_mode=True,
+                    skip_context_files=True,
+                    skip_memory=True,
+                )
+
+        assert agent.codex_runtime_enabled is True
+        assert agent.codex_runtime_mode == "app_server"
+        assert agent.codex_runtime_allow_runtime_tools == ["terminal", "write_file"]
+        assert agent.api_mode == "codex_responses"
+
+    def test_aiagent_sanitizes_codex_runtime_config(self, tmp_path):
+        custom_config = {
+            "codex_runtime": {
+                "enabled": "yes",
+                "mode": "banana",
+                "allow_runtime_tools": "terminal",
+            }
+        }
+        with patch.dict("os.environ", {"HERMES_HOME": str(tmp_path)}):
+            with (
+                patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+                patch("run_agent.check_toolset_requirements", return_value={}),
+                patch("hermes_cli.config.load_config", return_value=custom_config),
+                patch("run_agent.OpenAI"),
+            ):
+                agent = AIAgent(
+                    api_key="test-key-1234567890",
+                    base_url="https://openrouter.ai/api/v1",
+                    quiet_mode=True,
+                    skip_context_files=True,
+                    skip_memory=True,
+                )
+
+        assert agent.codex_runtime_enabled is False
+        assert agent.codex_runtime_mode == "responses_only"
+        assert agent.codex_runtime_allow_runtime_tools == []
+
+    def test_aiagent_neutralizes_explicit_codex_app_server_when_gate_off(self, tmp_path):
+        custom_config = {
+            "codex_runtime": {
+                "enabled": False,
+                "mode": "responses_only",
+                "allow_runtime_tools": [],
+            }
+        }
+        with patch.dict("os.environ", {"HERMES_HOME": str(tmp_path)}):
+            with (
+                patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+                patch("run_agent.check_toolset_requirements", return_value={}),
+                patch("hermes_cli.config.load_config", return_value=custom_config),
+                patch("run_agent.OpenAI"),
+            ):
+                agent = AIAgent(
+                    api_key="test-key-1234567890",
+                    base_url="https://chatgpt.com/backend-api/codex",
+                    provider="openai-codex",
+                    api_mode="codex_app_server",
+                    quiet_mode=True,
+                    skip_context_files=True,
+                    skip_memory=True,
+                )
+
+        assert agent.api_mode == "codex_responses"
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

@@ -116,6 +116,13 @@ def _get_model_config() -> Dict[str, Any]:
     model_cfg = config.get("model")
     if isinstance(model_cfg, dict):
         cfg = dict(model_cfg)
+        # Runtime gate state is intentionally rooted at ``codex_runtime.*``
+        # rather than under ``model``.  Runtime resolution historically only
+        # passed the model subsection through this path, so carry a sanitized
+        # copy here for the resolver while keeping user config shape stable.
+        codex_runtime_cfg = config.get("codex_runtime")
+        if isinstance(codex_runtime_cfg, dict):
+            cfg["codex_runtime"] = dict(codex_runtime_cfg)
         # Accept "model" as alias for "default" (users intuitively write model.model)
         if not cfg.get("default") and cfg.get("model"):
             cfg["default"] = cfg["model"]
@@ -175,9 +182,9 @@ _VALID_API_MODES = {
     "bedrock_converse",
     # Optional opt-in: hand the entire turn to a `codex app-server` subprocess
     # so terminal/file-ops/patching/sandboxing run inside Codex's own runtime
-    # instead of Hermes' tool dispatch. Gated behind config key
-    # `model.openai_runtime == "codex_app_server"` AND provider in
-    # {"openai", "openai-codex"}. Default is unchanged.
+    # instead of Hermes' tool dispatch. Gated behind `codex_runtime.enabled`
+    # AND `codex_runtime.mode == "app_server"`. Legacy model.openai_runtime
+    # is ignored for routing.
     "codex_app_server",
 }
 
@@ -197,22 +204,20 @@ def _maybe_apply_codex_app_server_runtime(
     api_mode: str,
     model_cfg: Optional[Dict[str, Any]],
 ) -> str:
-    """Optional opt-in: rewrite api_mode → "codex_app_server" for OpenAI/Codex
-    providers when the user has explicitly enabled that runtime via
-    `model.openai_runtime: codex_app_server` in config.yaml.
+    """Optional opt-in: route OpenAI/Codex turns through codex app-server.
 
-    Default behavior is preserved: when the key is unset, "auto", or empty,
-    this function is a no-op. Only providers in {"openai", "openai-codex"}
-    are eligible — other providers (anthropic, openrouter, etc.) cannot be
-    rerouted through codex.
-
-    Returns the (possibly-rewritten) api_mode."""
+    Authoritative gate: `codex_runtime.enabled` and `codex_runtime.mode ==
+    "app_server"`. Legacy `model.openai_runtime` is ignored for routing so
+    stale config cannot keep Codex active after rollback.
+    """
     if not model_cfg:
         return api_mode
     if provider not in ("openai", "openai-codex"):
         return api_mode
-    runtime = str(model_cfg.get("openai_runtime") or "").strip().lower()
-    if runtime == "codex_app_server":
+    codex_cfg = model_cfg.get("codex_runtime")
+    if not isinstance(codex_cfg, dict):
+        return api_mode
+    if codex_cfg.get("enabled") is True and str(codex_cfg.get("mode") or "").strip().lower() == "app_server":
         return "codex_app_server"
     return api_mode
 
@@ -338,7 +343,7 @@ def _resolve_runtime_from_pool_entry(
         base_url = re.sub(r"/v1/?$", "", base_url)
 
     # Optional opt-in: route OpenAI/Codex turns through `codex app-server`.
-    # Inert when `model.openai_runtime` is unset or "auto".
+    # Authoritative only when codex_runtime.enabled=true and mode=app_server.
     api_mode = _maybe_apply_codex_app_server_runtime(
         provider=provider, api_mode=api_mode, model_cfg=model_cfg
     )
@@ -859,9 +864,14 @@ def _resolve_explicit_runtime(
             last_refresh = creds.get("last_refresh")
             if not explicit_base_url:
                 base_url = creds.get("base_url", "").rstrip("/") or base_url
+        api_mode = _maybe_apply_codex_app_server_runtime(
+            provider="openai-codex",
+            api_mode="codex_responses",
+            model_cfg=model_cfg,
+        )
         return {
             "provider": "openai-codex",
-            "api_mode": "codex_responses",
+            "api_mode": api_mode,
             "base_url": base_url,
             "api_key": api_key,
             "source": "explicit",
@@ -1120,9 +1130,14 @@ def resolve_runtime_provider(
     if provider == "openai-codex":
         try:
             creds = resolve_codex_runtime_credentials()
+            api_mode = _maybe_apply_codex_app_server_runtime(
+                provider="openai-codex",
+                api_mode="codex_responses",
+                model_cfg=model_cfg,
+            )
             return {
                 "provider": "openai-codex",
-                "api_mode": "codex_responses",
+                "api_mode": api_mode,
                 "base_url": creds.get("base_url", "").rstrip("/"),
                 "api_key": creds.get("api_key", ""),
                 "source": creds.get("source", "hermes-auth-store"),

@@ -44,15 +44,25 @@ class TestGetCurrentRuntime:
         assert crs.get_current_runtime({"model": {}}) == "auto"
         assert crs.get_current_runtime({"model": {"openai_runtime": ""}}) == "auto"
 
+    def test_prefers_codex_runtime_flag_over_legacy_key(self):
+        cfg = {
+            "model": {"openai_runtime": "codex_app_server"},
+            "codex_runtime": {"enabled": True, "mode": "app_server"},
+        }
+        assert crs.get_current_runtime(cfg) == "codex_app_server"
+
+    def test_legacy_key_does_not_activate_runtime(self):
+        assert crs.get_current_runtime(
+            {"model": {"openai_runtime": "codex_app_server"}}
+        ) == "auto"
+        assert crs.get_legacy_runtime(
+            {"model": {"openai_runtime": "codex_app_server"}}
+        ) == "codex_app_server"
+
     def test_unrecognized_falls_back_to_auto(self):
         assert crs.get_current_runtime(
             {"model": {"openai_runtime": "garbage"}}
         ) == "auto"
-
-    def test_explicit_codex(self):
-        assert crs.get_current_runtime(
-            {"model": {"openai_runtime": "codex_app_server"}}
-        ) == "codex_app_server"
 
     def test_handles_non_dict_config(self):
         assert crs.get_current_runtime(None) == "auto"  # type: ignore[arg-type]
@@ -70,12 +80,23 @@ class TestSetRuntime:
     def test_returns_previous_value(self):
         cfg = {"model": {"openai_runtime": "codex_app_server"}}
         old = crs.set_runtime(cfg, "auto")
-        assert old == "codex_app_server"
-        assert cfg["model"]["openai_runtime"] == "auto"
+        assert old == "auto"
+        assert cfg["model"].get("openai_runtime") in (None, "")
 
     def test_invalid_value_raises(self):
         with pytest.raises(ValueError):
             crs.set_runtime({}, "garbage")
+
+    def test_rollback_clears_legacy_runtime_and_disables_codex_runtime(self):
+        cfg = {
+            "model": {"openai_runtime": "codex_app_server"},
+            "codex_runtime": {"enabled": True, "mode": "app_server"},
+        }
+        old = crs.set_runtime(cfg, "auto")
+        assert old == "codex_app_server"
+        assert cfg["model"].get("openai_runtime") in (None, "")
+        assert cfg["codex_runtime"]["enabled"] is False
+        assert cfg["codex_runtime"]["mode"] == "responses_only"
 
 
 class TestApply:
@@ -85,16 +106,17 @@ class TestApply:
                           return_value=(True, "0.130.0")):
             r = crs.apply(cfg, None)
         assert r.success
-        assert r.new_value == "codex_app_server"
-        assert r.old_value == "codex_app_server"
-        assert "codex_app_server" in r.message
+        assert r.new_value == "auto"
+        assert r.old_value == "auto"
+        assert "active execution mode: normal_tool_loop" in r.message
+        assert "legacy openai_runtime: 'codex_app_server'" in r.message
         assert "0.130.0" in r.message
 
     def test_no_change_when_already_set(self):
         cfg = {"model": {"openai_runtime": "auto"}}
         r = crs.apply(cfg, "auto")
         assert r.success
-        assert r.message == "openai_runtime already set to auto"
+        assert r.message == "codex_runtime already set to auto"
 
     def test_enable_blocked_when_codex_missing(self):
         cfg = {}
@@ -128,9 +150,42 @@ class TestApply:
         assert r.new_value == "codex_app_server"
         assert r.old_value == "auto"
         assert r.requires_new_session is True
-        assert "via MCP" in r.message  # hermes-tools callback message
         assert cfg["model"]["openai_runtime"] == "codex_app_server"
         assert persisted["model"]["openai_runtime"] == "codex_app_server"
+
+    def test_enable_writes_codex_runtime_authoritatively(self):
+        cfg = {"model": {"openai_runtime": "auto"}}
+        with patch.object(crs, "check_codex_binary_ok", return_value=(True, "0.130.0")), \
+             patch("hermes_cli.codex_runtime_plugin_migration.migrate"):
+            r = crs.apply(cfg, "codex_app_server")
+        assert r.success
+        assert cfg["codex_runtime"] == {
+            "enabled": True,
+            "mode": "app_server",
+            "allow_runtime_tools": crs.DEFAULT_RUNTIME_TOOLS,
+        }
+        assert cfg["model"]["openai_runtime"] == "codex_app_server"
+        assert "codex_runtime.enabled: True" in r.message
+
+    def test_disable_rolls_back_codex_runtime_and_legacy_key(self):
+        cfg = {
+            "model": {"openai_runtime": "codex_app_server"},
+            "codex_runtime": {
+                "enabled": True,
+                "mode": "app_server",
+                "allow_runtime_tools": ["terminal"],
+            },
+        }
+        r = crs.apply(cfg, "auto")
+        assert r.success
+        assert cfg["codex_runtime"] == {
+            "enabled": False,
+            "mode": "responses_only",
+            "allow_runtime_tools": [],
+        }
+        assert cfg["model"].get("openai_runtime") in (None, "")
+        assert r.requires_new_session is True
+        assert "restart/session" in r.message.lower()
 
     def test_disable_does_not_check_binary(self):
         cfg = {"model": {"openai_runtime": "codex_app_server"}}
@@ -140,7 +195,7 @@ class TestApply:
         # Binary check is irrelevant when disabling — should not be called
         # with the codex_app_server enable-gate signature.
         assert r.new_value == "auto"
-        assert r.old_value == "codex_app_server"
+        assert r.old_value == "auto"
 
     def test_persist_callback_failure_reported(self):
         cfg = {}

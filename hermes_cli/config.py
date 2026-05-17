@@ -554,7 +554,13 @@ DEFAULT_CONFIG = {
         "image_input_mode": "auto",
         "disabled_toolsets": [],
     },
-    
+
+    "codex_runtime": {
+        "enabled": False,
+        "mode": "responses_only",
+        "allow_runtime_tools": [],
+    },
+
     "terminal": {
         "backend": "local",
         "modal_mode": "auto",

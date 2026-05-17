@@ -135,6 +135,19 @@ def _build_server() -> Any:
 
     # Pull authoritative Hermes tool schemas for the ones we expose, so
     # MCP clients see the same parameter docs Hermes gives the model.
+    configured_allowlist = {
+        name.strip()
+        for name in os.environ.get("HERMES_CODEX_RUNTIME_TOOLS", "").split(",")
+        if name.strip()
+    }
+    blocked_tools = {
+        "memory", "session_search", "send_message", "cronjob",
+        "clarify", "todo", "delegate_task",
+    }
+    effective_tools = tuple(
+        name for name in EXPOSED_TOOLS
+        if name in configured_allowlist and name not in blocked_tools
+    )
     all_defs = {
         td["function"]["name"]: td["function"]
         for td in (get_tool_definitions(quiet_mode=True) or [])
@@ -143,7 +156,7 @@ def _build_server() -> Any:
 
     exposed_count = 0
 
-    for name in EXPOSED_TOOLS:
+    for name in effective_tools:
         spec = all_defs.get(name)
         if spec is None:
             logger.debug(
@@ -189,7 +202,7 @@ def _build_server() -> Any:
     logger.info(
         "hermes-tools MCP server registered %d/%d tools",
         exposed_count,
-        len(EXPOSED_TOOLS),
+        len(effective_tools),
     )
     return mcp
 
