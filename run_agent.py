@@ -3594,6 +3594,13 @@ class AIAgent:
             or self._needs_mimo_tool_reasoning()
         )
 
+    def _is_local_cache_sensitive_backend(self) -> bool:
+        """Return True for local OpenAI-compatible backends with prefix caches."""
+        provider = (self.provider or "").lower()
+        if provider in {"ollama", "lmstudio"}:
+            return True
+        return bool(self.base_url and is_local_endpoint(self.base_url))
+
     def _needs_kimi_tool_reasoning(self) -> bool:
         """Return True when the current provider is Kimi / Moonshot thinking mode.
 
@@ -3604,12 +3611,19 @@ class AIAgent:
         Also detects Kimi models served through third-party providers (e.g.
         ollama-cloud) by matching ``kimi`` in the model name.
         """
+        provider = (self.provider or "").lower()
+        model = (self.model or "").lower()
+        provider_model_echo = (
+            "kimi" in model
+            and provider not in {"openrouter"}
+            and not base_url_host_matches(self.base_url, "openrouter.ai")
+        )
         return (
-            self.provider in {"kimi-coding", "kimi-coding-cn"}
+            provider in {"kimi-coding", "kimi-coding-cn"}
             or base_url_host_matches(self.base_url, "api.kimi.com")
             or base_url_host_matches(self.base_url, "moonshot.ai")
             or base_url_host_matches(self.base_url, "moonshot.cn")
-            or "kimi" in (self.model or "").lower()
+            or provider_model_echo
         )
 
     def _needs_deepseek_tool_reasoning(self) -> bool:
