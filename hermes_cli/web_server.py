@@ -3156,8 +3156,18 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
 def _is_public_bind() -> bool:
-    """True when bound to all-interfaces (operator used --insecure)."""
-    return getattr(app.state, "bound_host", "") in {"0.0.0.0", "::"}
+    """True when the dashboard is intentionally network-reachable.
+
+    ``hermes dashboard`` refuses non-loopback binds unless the operator passes
+    ``--insecure``.  That includes both all-interface binds (``0.0.0.0``/``::``)
+    and explicit LAN/Tailscale binds (for example ``100.x.y.z``).  The WebSocket
+    PTY endpoints still require the dashboard session token, so once the server
+    is deliberately bound off-loopback, non-loopback WebSocket clients must be
+    allowed as well.  Otherwise ``/api/pty`` closes before accept and the browser
+    can only render the generic ``[session ended]`` banner.
+    """
+    bound_host = getattr(app.state, "bound_host", "")
+    return bool(bound_host) and bound_host not in _LOOPBACK_HOSTS
 
 
 def _ws_client_is_allowed(ws: "WebSocket") -> bool:

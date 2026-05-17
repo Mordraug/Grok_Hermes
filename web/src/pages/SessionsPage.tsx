@@ -364,7 +364,11 @@ function SessionRow({
               title={t.sessions.resumeInChat}
               onClick={(e) => {
                 e.stopPropagation();
-                navigate(`/chat?resume=${encodeURIComponent(session.id)}`);
+                const qs = new URLSearchParams({
+                  resume: session.id,
+                  resumeNonce: String(Date.now()),
+                });
+                navigate(`/chat?${qs.toString()}`);
               }}
             >
               <Play />
