@@ -460,6 +460,7 @@ class TestSendVoiceReply:
         assert call_kwargs["reply_to"] == "462"
         assert call_kwargs["metadata"] == {
             "thread_id": "20197",
+            "direct_messages_topic_id": "20197",
             "telegram_dm_topic_reply_fallback": True,
             "telegram_reply_to_message_id": "462",
         }
