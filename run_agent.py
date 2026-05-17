@@ -6235,6 +6235,8 @@ class AIAgent:
             timestamp_line += f"\nModel: {self.model}"
         if self.provider:
             timestamp_line += f"\nProvider: {self.provider}"
+        if self.base_url:
+            timestamp_line += f"\nBase URL: {self.base_url}"
         volatile_parts.append(timestamp_line)
 
         return {
