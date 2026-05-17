@@ -14,6 +14,7 @@ web_extract all failed on Kimi Coding Plan users.
 
 from __future__ import annotations
 
+import inspect
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -235,3 +236,38 @@ def test_resolve_provider_client_kimi_coding_wraps_anthropic(monkeypatch, tmp_pa
         f"{type(client).__name__}"
     )
     assert "kimi.com/coding" in str(client.base_url)
+
+
+# ---------------------------------------------------------------------------
+# Integration: resolve_provider_client for Gemini Cloud Code async provider
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_provider_client_google_gemini_cli_async_uses_cloudcode_adapter(tmp_path, monkeypatch):
+    """async_mode must preserve the Gemini Cloud Code adapter path.
+
+    Regression guard: converting the sync GeminiCloudCodeClient through the
+    generic OpenAI branch builds AsyncOpenAI(base_url='cloudcode-pa://google'),
+    which cannot speak the Code Assist transport.
+    """
+    from openai import AsyncOpenAI
+
+    from agent.auxiliary_client import resolve_provider_client
+    from agent.gemini_cloudcode_adapter import (
+        AsyncGeminiCloudCodeClient,
+        MARKER_BASE_URL,
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    client, model = resolve_provider_client(
+        "google-gemini-cli",
+        "gemini-3-flash-preview",
+        async_mode=True,
+    )
+
+    assert model == "gemini-3-flash-preview"
+    assert isinstance(client, AsyncGeminiCloudCodeClient)
+    assert not isinstance(client, AsyncOpenAI)
+    assert str(client.base_url) == MARKER_BASE_URL
+    assert inspect.iscoroutinefunction(client.chat.completions.create)

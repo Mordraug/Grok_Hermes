@@ -28,12 +28,13 @@ reverse-engineered from the opencode-gemini-auth and clawdbot implementations.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 import uuid
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 import httpx
 
@@ -588,6 +589,19 @@ class _GeminiChatNamespace:
         self.completions = _GeminiChatCompletions(client)
 
 
+class _AsyncGeminiChatCompletions:
+    def __init__(self, client: "AsyncGeminiCloudCodeClient"):
+        self._client = client
+
+    async def create(self, **kwargs: Any) -> Any:
+        return await self._client._create_chat_completion(**kwargs)
+
+
+class _AsyncGeminiChatNamespace:
+    def __init__(self, client: "AsyncGeminiCloudCodeClient"):
+        self.completions = _AsyncGeminiChatCompletions(client)
+
+
 class GeminiCloudCodeClient:
     """Minimal OpenAI-SDK-compatible facade over Code Assist v1internal."""
 
@@ -757,6 +771,55 @@ class GeminiCloudCodeClient:
                 ) from exc
 
         return _generator()
+
+
+class AsyncGeminiCloudCodeClient:
+    """Async OpenAI-SDK-compatible facade over ``GeminiCloudCodeClient``.
+
+    The Cloud Code adapter owns provider-specific request translation and OAuth
+    handling. Async auxiliary callers must keep using that adapter path rather
+    than falling back to a generic ``AsyncOpenAI`` pointed at the marker URL.
+    """
+
+    def __init__(self, sync_client: Optional[GeminiCloudCodeClient] = None, **kwargs: Any):
+        self._sync_client = sync_client or GeminiCloudCodeClient(**kwargs)
+        self.api_key = self._sync_client.api_key
+        self.base_url = self._sync_client.base_url
+        self._default_headers = self._sync_client._default_headers
+        self.chat = _AsyncGeminiChatNamespace(self)
+        self.is_closed = False
+
+    async def _create_chat_completion(self, **kwargs: Any) -> Any:
+        if kwargs.get("stream"):
+            sync_iter = await asyncio.to_thread(
+                self._sync_client._create_chat_completion, **kwargs
+            )
+
+            async def _async_stream() -> AsyncIterator[_GeminiStreamChunk]:
+                iterator = iter(sync_iter)
+                sentinel = object()
+
+                def _next_chunk() -> Any:
+                    return next(iterator, sentinel)
+
+                while True:
+                    chunk = await asyncio.to_thread(_next_chunk)
+                    if chunk is sentinel:
+                        break
+                    yield chunk
+
+            return _async_stream()
+        return await asyncio.to_thread(self._sync_client._create_chat_completion, **kwargs)
+
+    async def close(self) -> None:
+        self.is_closed = True
+        await asyncio.to_thread(self._sync_client.close)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
 
 def _gemini_http_error(response: httpx.Response) -> CodeAssistError:

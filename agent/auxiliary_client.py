@@ -755,7 +755,7 @@ class _CodexCompletionsAdapter:
 
         def _check_cancelled() -> None:
             if deadline is not None and time.monotonic() >= deadline:
-                timed_out.set()
+                _close_client_on_timeout()
                 raise TimeoutError(_timeout_message())
             try:
                 from tools.interrupt import is_interrupted
@@ -2709,6 +2709,16 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     if isinstance(sync_client, AnthropicAuxiliaryClient):
         return AsyncAnthropicAuxiliaryClient(sync_client), model
     try:
+        from agent.gemini_cloudcode_adapter import (
+            AsyncGeminiCloudCodeClient,
+            GeminiCloudCodeClient,
+        )
+
+        if isinstance(sync_client, GeminiCloudCodeClient):
+            return AsyncGeminiCloudCodeClient(sync_client), model
+    except ImportError:
+        pass
+    try:
         from agent.gemini_native_adapter import GeminiNativeClient, AsyncGeminiNativeClient
 
         if isinstance(sync_client, GeminiNativeClient):
@@ -3333,6 +3343,20 @@ def resolve_provider_client(
             return resolve_provider_client("openai-codex", model, async_mode)
         if provider == "xai-oauth":
             return resolve_provider_client("xai-oauth", model, async_mode)
+        if provider == "google-gemini-cli":
+            # Gemini CLI / Cloud Code Assist uses Google OAuth, not an API key.
+            # Its adapter exposes the same .chat.completions.create() surface
+            # as OpenAI clients, so text-only auxiliary tasks (compression,
+            # title generation, etc.) can use it directly when explicitly
+            # selected via auxiliary.<task>.provider.
+            from agent.gemini_cloudcode_adapter import GeminiCloudCodeClient
+
+            final_model = _normalize_resolved_model(
+                model or "gemini-3-flash-preview", provider
+            )
+            client = GeminiCloudCodeClient()
+            return (_to_async_client(client, final_model, is_vision=is_vision)
+                    if async_mode else (client, final_model))
         # Other OAuth providers not directly supported
         logger.warning("resolve_provider_client: OAuth provider %s not "
                        "directly supported, try 'auto'", provider)
@@ -3775,6 +3799,32 @@ def _force_close_async_httpx(client: Any) -> None:
         inner = getattr(client, "_client", None)
         if inner is not None and not getattr(inner, "is_closed", True):
             inner._state = ClientState.CLOSED
+    except Exception:
+        pass
+    # AsyncGeminiCloudCodeClient owns no async httpx transport of its own — it
+    # wraps a sync GeminiCloudCodeClient whose httpx.Client connection pool
+    # would otherwise leak on stale-loop eviction / shutdown. Close it here so
+    # both cleanup paths reach the embedded client.
+    _close_embedded_gemini_sync_client(client)
+
+
+def _close_embedded_gemini_sync_client(client: Any) -> None:
+    """Close the sync GeminiCloudCodeClient wrapped by an async adapter.
+
+    ``AsyncGeminiCloudCodeClient`` delegates every request to a wrapped
+    ``GeminiCloudCodeClient`` that owns a real ``httpx.Client``. Its own
+    ``close`` is a coroutine, so the sync close path in
+    ``shutdown_cached_clients`` skips it, and ``cleanup_stale_async_clients``
+    only neuters async transports — neither reaches the embedded sync pool.
+    """
+    sync_client = getattr(client, "_sync_client", None)
+    if sync_client is None:
+        return
+    close_fn = getattr(sync_client, "close", None)
+    if close_fn is None:
+        return
+    try:
+        close_fn()
     except Exception:
         pass
 
