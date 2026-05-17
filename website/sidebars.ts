@@ -105,6 +105,7 @@ const sidebars: SidebarsConfig = {
           label: 'Advanced',
           items: [
             'user-guide/features/spotify',
+            'user-guide/features/jira',
           ],
         },
         {
