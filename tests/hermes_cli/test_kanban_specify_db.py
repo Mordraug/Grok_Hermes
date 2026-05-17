@@ -182,3 +182,85 @@ def test_specify_second_call_noop_false(kanban_home):
         assert kb.specify_triage_task(conn, tid, body="spec") is True
     with kb.connect() as conn:
         assert kb.specify_triage_task(conn, tid, body="spec again") is False
+
+
+# ---------------------------------------------------------------------------
+# Phase-1 triage layer: assignee_suggestion + labels on the DB write
+# ---------------------------------------------------------------------------
+
+def test_specify_writes_assignee_suggestion_when_empty(kanban_home):
+    with kb.connect() as conn:
+        tid = _create_triage(conn, title="rough")
+        assert kb.get_task(conn, tid).assignee in (None, "")
+    with kb.connect() as conn:
+        ok = kb.specify_triage_task(
+            conn,
+            tid,
+            body="spec body",
+            assignee_suggestion="h2coder",
+        )
+    assert ok is True
+    with kb.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task.assignee == "h2coder"
+
+
+def test_specify_does_not_overwrite_existing_assignee(kanban_home):
+    with kb.connect() as conn:
+        tid = _create_triage(conn, title="rough", assignee="h2architect")
+    with kb.connect() as conn:
+        ok = kb.specify_triage_task(
+            conn,
+            tid,
+            body="spec body",
+            assignee_suggestion="h2coder",  # ignored — already set
+        )
+    assert ok is True
+    with kb.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task.assignee == "h2architect"
+
+
+def test_specify_labels_uses_labels_column(kanban_home):
+    """The schema includes a ``labels`` column (added by the migration in
+    kanban_db._migrate_add_labels_column). Labels go in the column; the
+    event payload reports the change in ``changed_fields`` but does not
+    duplicate the list."""
+    with kb.connect() as conn:
+        tid = _create_triage(conn, title="rough")
+    with kb.connect() as conn:
+        ok = kb.specify_triage_task(
+            conn,
+            tid,
+            body="spec body",
+            labels=["large", "parallel-fan-out"],
+            author="ace",
+        )
+    assert ok is True
+    # Labels written to the column.
+    with kb.connect() as conn:
+        row = conn.execute(
+            "SELECT labels FROM tasks WHERE id = ?", (tid,)
+        ).fetchone()
+        events = kb.list_events(conn, tid)
+    import json as _json
+    assert _json.loads(row["labels"]) == ["large", "parallel-fan-out"]
+    # Event payload reports labels in changed_fields but does NOT also
+    # carry the labels list (no need — they're in the column).
+    spec_ev = next(e for e in events if e.kind == "specified")
+    assert "labels" in (spec_ev.payload.get("changed_fields") or [])
+    assert "labels" not in (spec_ev.payload or {})
+
+
+def test_specify_assignee_suggestion_none_does_nothing(kanban_home):
+    """Passing ``assignee_suggestion=None`` is a no-op on assignee."""
+    with kb.connect() as conn:
+        tid = _create_triage(conn, title="rough")
+    with kb.connect() as conn:
+        ok = kb.specify_triage_task(
+            conn, tid, body="spec body", assignee_suggestion=None
+        )
+    assert ok is True
+    with kb.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task.assignee in (None, "")

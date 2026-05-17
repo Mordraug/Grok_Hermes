@@ -797,7 +797,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``max_retries=1`` blocks on the first failure. NULL (the common
     -- case) falls through to the dispatcher-level ``kanban.failure_limit``
     -- config and then ``DEFAULT_FAILURE_LIMIT``.
-    max_retries          INTEGER
+    max_retries          INTEGER,
+    -- Triage labels for routing. JSON-encoded array of strings (tags
+    -- like "bug", "infra", "needs-spec"). Populated by the Kanban
+    -- specifier (LLM) during triage and consumed by the routing engine
+    -- to pick an assignee/template. Stored separately from
+    -- ``metadata`` on ``task_runs`` so tags stay structurally distinct
+    -- from arbitrary per-run data. Defaults to ``'[]'`` so existing
+    -- reads never see NULL.
+    labels               TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1077,6 +1085,11 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         # they were getting before the column existed).
         _add_column_if_missing(conn, "tasks", "max_retries", "max_retries INTEGER")
 
+    # Triage labels (JSON array of strings) for the Kanban routing
+    # layer. Adds NOT NULL DEFAULT '[]' so legacy rows immediately
+    # satisfy ``json.loads(labels)`` invariants.
+    _migrate_add_labels_column(conn)
+
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
     ev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_events)")}
@@ -1168,6 +1181,27 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "UPDATE task_events SET kind = ? WHERE kind = ?",
             (new, old),
         )
+
+
+def _migrate_add_labels_column(conn: sqlite3.Connection) -> bool:
+    """Add ``tasks.labels`` (JSON array of strings) to legacy DBs.
+
+    Phase-1 of the Kanban triage layer: the column is written by the
+    LLM specifier and read by the routing engine. Kept as its own
+    migration so the schema change is auditable in isolation and can
+    be added/removed without touching ``_migrate_add_optional_columns``.
+
+    Idempotent: a ``PRAGMA table_info`` check skips the ALTER on DBs
+    that already have the column (fresh installs via ``SCHEMA_SQL``
+    and old DBs we've already migrated). Returns ``True`` when the
+    column was actually added by this call.
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if "labels" in cols:
+        return False
+    return _add_column_if_missing(
+        conn, "tasks", "labels", "labels TEXT NOT NULL DEFAULT '[]'"
+    )
 
 
 @contextlib.contextmanager
@@ -1441,6 +1475,74 @@ def _find_missing_parents(conn: sqlite3.Connection, parents: Iterable[str]) -> l
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return Task.from_row(row) if row else None
+
+
+def get_task_labels(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """Return the triage labels for ``task_id`` as a list of strings.
+
+    Returns an empty list when the task has no labels (the column
+    default) or when the task does not exist. Malformed rows (column
+    holds non-array JSON, written by some external tool) also return
+    ``[]`` rather than raising; the routing engine should treat
+    "unlabeled" as the safe default.
+    """
+    row = conn.execute(
+        "SELECT labels FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        return []
+    raw = row["labels"]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, str)]
+
+
+def set_task_labels(
+    conn: sqlite3.Connection, task_id: str, labels: list[str]
+) -> bool:
+    """Replace the triage labels for ``task_id`` with ``labels``.
+
+    ``labels`` must be a list of strings; tuples and other iterables
+    are rejected so a stray ``"foo"`` (a string is iterable!) doesn't
+    silently become ``["f", "o", "o"]``. Each entry is stripped and
+    empty entries are dropped; duplicates are de-duped (order
+    preserved) so the LLM specifier can re-emit a tag set without
+    growing the column.
+
+    Returns ``True`` when a row was updated, ``False`` when no task
+    with ``task_id`` exists. Raises :class:`TypeError` for malformed
+    input.
+    """
+    if not isinstance(labels, list):
+        raise TypeError(
+            f"labels must be a list of strings, got {type(labels).__name__}"
+        )
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in labels:
+        if not isinstance(item, str):
+            raise TypeError(
+                "labels must contain only strings, got "
+                f"{type(item).__name__}: {item!r}"
+            )
+        stripped = item.strip()
+        if not stripped or stripped in seen:
+            continue
+        seen.add(stripped)
+        cleaned.append(stripped)
+    encoded = json.dumps(cleaned, ensure_ascii=False)
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET labels = ? WHERE id = ?",
+            (encoded, task_id),
+        )
+        return cur.rowcount > 0
 
 
 def list_tasks(
@@ -2698,6 +2800,8 @@ def specify_triage_task(
     *,
     title: Optional[str] = None,
     body: Optional[str] = None,
+    assignee_suggestion: Optional[str] = None,
+    labels: Optional[list[str]] = None,
     author: Optional[str] = None,
 ) -> bool:
     """Flesh out a triage task and promote it to ``todo``.
@@ -2712,15 +2816,54 @@ def specify_triage_task(
     dispatcher tick, which keeps the normal parent-gating behaviour intact
     for specified tasks that happen to have open parents.
 
+    ``assignee_suggestion`` is a *suggestion only*. It is written into the
+    ``assignee`` column ONLY when the task currently has no assignee — we
+    never overwrite an existing assignee, since a human (or a routing
+    engine) may already have made a deliberate choice. A downstream
+    routing engine may still override this on a later pass.
+
+    ``labels`` are short routing/cost tags. If the ``tasks.labels`` column
+    exists (added by a parallel migration), labels are stored there as a
+    JSON array. If it doesn't exist, we fall back to a ``tasks.metadata``
+    column (also JSON, with labels nested under the ``labels`` key) when
+    that column is present. If neither column exists, labels are recorded
+    in the ``specified`` event payload so they're recoverable from the
+    audit log.
+
     ``author`` is recorded on an audit comment only when at least one of
-    ``title`` / ``body`` actually changed — avoids noisy comment spam for
+    the writable fields actually changed — avoids noisy comment spam for
     status-only promotions.
     """
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
+    # Decide up-front whether we have a ``labels`` or ``metadata`` column to
+    # write into. PRAGMA is cheap (single round-trip, no locking) so doing
+    # it here keeps the SQL builder below tidy. Cached schema lookups would
+    # be a micro-optimisation we don't need yet — specify is rare.
+    task_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+    }
+    has_labels_col = "labels" in task_cols
+    has_metadata_col = "metadata" in task_cols
+    norm_labels: Optional[list[str]] = None
+    if labels is not None:
+        # Defensive normalisation at the DB boundary too: callers should
+        # have already cleaned the list, but a bogus entry here would
+        # corrupt the stored JSON.
+        norm_labels = [
+            str(label).strip()
+            for label in labels
+            if isinstance(label, str) and str(label).strip()
+        ]
+    norm_assignee_suggestion: Optional[str] = None
+    if assignee_suggestion is not None:
+        cleaned = assignee_suggestion.strip()
+        if cleaned:
+            norm_assignee_suggestion = cleaned
     with write_txn(conn):
         existing = conn.execute(
-            "SELECT title, body FROM tasks WHERE id = ? AND status = 'triage'",
+            "SELECT title, body, assignee FROM tasks "
+            "WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
         if existing is None:
@@ -2736,6 +2879,51 @@ def specify_triage_task(
             sets.append("body = ?")
             params.append(body)
             changed_fields.append("body")
+        # Only fill assignee when it's currently empty — never overwrite
+        # an existing one. A pre-existing assignee may have come from the
+        # user (CLI ``--assignee``) or a routing engine; both take
+        # precedence over an LLM suggestion.
+        if (
+            norm_assignee_suggestion is not None
+            and not (existing["assignee"] or "")
+        ):
+            sets.append("assignee = ?")
+            params.append(_canonical_assignee(norm_assignee_suggestion))
+            changed_fields.append("assignee")
+        # Labels: prefer a dedicated ``labels`` column when present, then
+        # ``metadata`` (storing ``{"labels": [...]}``); if neither exists
+        # the payload of the ``specified`` event below carries the labels.
+        labels_payload_for_event: Optional[list[str]] = None
+        if norm_labels is not None:
+            if has_labels_col:
+                sets.append("labels = ?")
+                params.append(json.dumps(norm_labels, ensure_ascii=False))
+                changed_fields.append("labels")
+            elif has_metadata_col:
+                # Merge into any existing metadata so we don't clobber
+                # unrelated fields the routing engine may also write.
+                existing_meta_row = conn.execute(
+                    "SELECT metadata FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                meta: dict[str, Any] = {}
+                if existing_meta_row and existing_meta_row["metadata"]:
+                    try:
+                        loaded = json.loads(existing_meta_row["metadata"])
+                        if isinstance(loaded, dict):
+                            meta = loaded
+                    except (ValueError, TypeError):
+                        meta = {}
+                meta["labels"] = norm_labels
+                sets.append("metadata = ?")
+                params.append(json.dumps(meta, ensure_ascii=False))
+                changed_fields.append("labels")
+            else:
+                # No persistent home for labels yet — embed them in the
+                # 'specified' event payload below so they're recoverable.
+                labels_payload_for_event = norm_labels
+                if norm_labels:
+                    changed_fields.append("labels")
         params.append(task_id)
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
@@ -2762,11 +2950,22 @@ def specify_triage_task(
                     int(time.time()),
                 ),
             )
+        event_payload: Optional[dict[str, Any]] = None
+        if changed_fields or labels_payload_for_event is not None:
+            event_payload = {}
+            if changed_fields:
+                event_payload["changed_fields"] = changed_fields
+            if labels_payload_for_event is not None:
+                # Fallback storage: keeps labels recoverable from the
+                # audit log when no schema column is available. Same key
+                # shape as the metadata fallback (``labels``) for
+                # downstream consistency.
+                event_payload["labels"] = labels_payload_for_event
         _append_event(
             conn,
             task_id,
             "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
+            event_payload,
         )
     # Outside the write_txn above, so we don't nest BEGIN IMMEDIATE — the
     # ready-promotion pass opens its own IMMEDIATE txn. This runs the same
