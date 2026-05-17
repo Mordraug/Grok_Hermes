@@ -1149,6 +1149,12 @@ class _StreamErrorEvent(Exception):
         }
 
 
+# ── Kanban integration constants ──────────────────────────────────────────
+KANBAN_COMPLETE_FUNC = "kanban_complete"
+KANBAN_BLOCK_FUNC = "kanban_block"
+KANBAN_TASK_ENV = "HERMES_KANBAN_TASK"
+
+
 class AIAgent:
     """
     AI Agent with tool calling capabilities.
@@ -15782,11 +15788,11 @@ class AIAgent:
             # protocol violation).  The agent loop strips tools before calling
             # _handle_max_iterations, so the model cannot call kanban_block
             # itself — we must do it on its behalf.
-            _kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+            _kanban_task = os.environ.get(KANBAN_TASK_ENV)
             if _kanban_task:
                 try:
                     handle_function_call(
-                        "kanban_block",
+                        KANBAN_BLOCK_FUNC,
                         {
                             "task_id": _kanban_task,
                             "reason": (
@@ -15820,24 +15826,24 @@ class AIAgent:
         # The exhaustion path (kanban_block) is handled above in the
         # _handle_max_iterations branch.
         if completed:
-            _kanban_task_complete = os.environ.get("HERMES_KANBAN_TASK")
-            if _kanban_task_complete:
+            kanban_task_id = os.environ.get(KANBAN_TASK_ENV)
+            if kanban_task_id:
                 try:
                     handle_function_call(
-                        "kanban_complete",
+                        KANBAN_COMPLETE_FUNC,
                         {
-                            "task_id": _kanban_task_complete,
+                            "task_id": kanban_task_id,
                         },
                         task_id=effective_task_id,
                     )
                     logger.info(
                         "kanban_complete called for task %s after normal completion",
-                        _kanban_task_complete,
+                        kanban_task_id,
                     )
                 except Exception:
                     logger.warning(
                         "Failed to call kanban_complete for task %s",
-                        _kanban_task_complete,
+                        kanban_task_id,
                         exc_info=True,
                     )
 
