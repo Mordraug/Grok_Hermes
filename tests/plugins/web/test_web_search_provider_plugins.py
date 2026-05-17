@@ -82,6 +82,7 @@ class TestBundledPluginsRegister:
             "ddgs",
             "exa",
             "firecrawl",
+            "gemini",
             "parallel",
             "searxng",
             "tavily",
@@ -94,6 +95,7 @@ class TestBundledPluginsRegister:
             ("ddgs", True, False, False),
             ("searxng", True, False, False),
             ("exa", True, True, False),
+            ("gemini", True, True, False),
             ("parallel", True, True, False),
             ("tavily", True, True, True),
             # firecrawl: search + extract + crawl. Crawl was originally
@@ -120,7 +122,7 @@ class TestBundledPluginsRegister:
 
     @pytest.mark.parametrize(
         "plugin_name",
-        ["brave-free", "ddgs", "searxng", "exa", "parallel", "tavily", "firecrawl"],
+        ["brave-free", "ddgs", "searxng", "exa", "gemini", "parallel", "tavily", "firecrawl"],
     )
     def test_each_plugin_has_name_and_display_name(self, plugin_name: str) -> None:
         _ensure_plugins_loaded()
@@ -133,7 +135,7 @@ class TestBundledPluginsRegister:
 
     @pytest.mark.parametrize(
         "plugin_name",
-        ["brave-free", "ddgs", "searxng", "exa", "parallel", "tavily", "firecrawl"],
+        ["brave-free", "ddgs", "searxng", "exa", "gemini", "parallel", "tavily", "firecrawl"],
     )
     def test_each_plugin_has_setup_schema(self, plugin_name: str) -> None:
         """``get_setup_schema()`` returns a dict the picker can consume."""
@@ -185,6 +187,51 @@ class TestIsAvailable:
         assert p.is_available() is False
         monkeypatch.setenv("TAVILY_API_KEY", "real")
         assert p.is_available() is True
+
+
+
+    def test_gemini_available_with_google_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Gemini is available with GOOGLE_API_KEY."""
+        _ensure_plugins_loaded()
+        from agent.web_search_registry import get_provider
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+        p = get_provider("gemini")
+        assert p.is_available()
+
+
+
+    def test_gemini_requires_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _ensure_plugins_loaded()
+        from agent.web_search_registry import get_provider
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        p = get_provider("gemini")
+        assert not p.is_available()
+
+    def test_gemini_available_with_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _ensure_plugins_loaded()
+        from agent.web_search_registry import get_provider
+        monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+        p = get_provider("gemini")
+        assert p.is_available()
+
+    def test_gemini_available_with_google_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _ensure_plugins_loaded()
+        from agent.web_search_registry import get_provider
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+        p = get_provider("gemini")
+        assert p.is_available()
+
+    def test_gemini_available_with_google_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Gemini is available with GOOGLE_API_KEY."""
+        _ensure_plugins_loaded()
+        from agent.web_search_registry import get_provider
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+        p = get_provider("gemini")
+        assert p.is_available()
 
     def test_exa_requires_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _ensure_plugins_loaded()

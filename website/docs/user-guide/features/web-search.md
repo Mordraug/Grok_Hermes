@@ -23,6 +23,7 @@ Both are configured through a single backend selection. Providers are chosen via
 | **Tavily** | `TAVILY_API_KEY` | ✔ | ✔ | ✔ | 1 000 searches/mo |
 | **Exa** | `EXA_API_KEY` | ✔ | ✔ | — | 1 000 searches/mo |
 | **Parallel** | `PARALLEL_API_KEY` | ✔ | ✔ | — | Paid |
+| **Gemini** | `GEMINI_API_KEY` | ✔ | ✔ | — | ✔ Free tier available |
 
 **Per-capability split:** you can use different providers for search and extract independently — for example SearXNG (free) for search and Firecrawl for extract. See [Per-capability configuration](#per-capability-configuration) below.
 
@@ -269,6 +270,28 @@ Get access at [parallel.ai](https://parallel.ai).
 
 ---
 
+### Gemini
+
+Google Search Grounding via the Gemini API. This provides high-quality web search and extraction using Google's live index.
+
+```bash
+# ~/.hermes/.env
+GEMINI_API_KEY=your-gemini-key-here
+# or GOOGLE_API_KEY
+```
+
+Get a key at [Google AI Studio](https://aistudio.google.com/app/apikey). Both `GEMINI_API_KEY` and `GOOGLE_API_KEY` are supported.
+
+By default, the Gemini provider uses `gemini-3.1-flash-lite` for search grounding. You can configure a different model in `config.yaml`:
+
+```yaml
+# ~/.hermes/config.yaml
+web:
+  gemini_model: "gemini-3.1-flash-lite"
+```
+
+---
+
 ## Configuration
 
 ### Single backend
@@ -309,6 +332,7 @@ If no backend is explicitly configured, Hermes picks the first available one bas
 | `PARALLEL_API_KEY` | parallel |
 | `TAVILY_API_KEY` | tavily |
 | `EXA_API_KEY` | exa |
+| `GEMINI_API_KEY` or `GOOGLE_API_KEY` | gemini |
 | `SEARXNG_URL` | searxng |
 
 ---
