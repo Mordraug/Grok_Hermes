@@ -2337,6 +2337,7 @@ class AIAgent:
         # 3. Check general plugin system (user-installed plugins)
         # 4. Fall back to built-in ContextCompressor
         _selected_engine = None
+        _ctx_cfg = {}
         _engine_name = "compressor"  # default
         try:
             _ctx_cfg = _agent_cfg.get("context", {}) if isinstance(_agent_cfg, dict) else {}
@@ -2344,7 +2345,40 @@ class AIAgent:
         except Exception:
             pass
 
-        if _engine_name != "compressor":
+        _engine_name = str(_engine_name).strip().lower()
+        if _engine_name == "dag":
+            try:
+                _dag_cfg = _ctx_cfg.get("dag", {}) if isinstance(_ctx_cfg, dict) else {}
+                if not isinstance(_dag_cfg, dict):
+                    _dag_cfg = {}
+                _platform_name = str(self.platform or "cli").strip().lower()
+                _gateway_enabled = str(
+                    _dag_cfg.get("gateway_enabled", os.getenv("HERMES_DAG_CONTEXT_GATEWAY_ENABLED", ""))
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                _mutation_queue_enabled = str(
+                    _dag_cfg.get("mutation_queue_enabled", os.getenv("HERMES_DAG_CONTEXT_MUTATION_QUEUE_ENABLED", ""))
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                if _platform_name not in {"", "cli"} and not _gateway_enabled:
+                    logger.warning(
+                        "DAG context engine requested on gateway platform '%s' but "
+                        "context.dag.gateway_enabled is not set — using built-in compressor",
+                        _platform_name,
+                    )
+                else:
+                    from agent.context_dag_engine import DAGContextEngine
+                    _selected_engine = DAGContextEngine(
+                        session_db=self._session_db,
+                        enabled=True,
+                        threshold_percent=compression_threshold,
+                        gateway_enabled=_gateway_enabled,
+                        mutation_queue_enabled=_mutation_queue_enabled,
+                    )
+            except Exception as _dag_load_err:
+                logger.warning(
+                    "Native DAG context engine unavailable — falling back to built-in compressor: %s",
+                    _dag_load_err,
+                )
+        elif _engine_name != "compressor":
             # Try loading from plugins/context_engine/<name>/
             try:
                 from plugins.context_engine import load_context_engine
@@ -4585,6 +4619,84 @@ class AIAgent:
             if isinstance(msg, dict) and msg.get("role") == "user":
                 msg["content"] = override
 
+    def _projection_message_signature(self, msg: Dict) -> tuple:
+        """Stable identity for matching projection rows to raw current-turn rows."""
+        try:
+            content_key = json.dumps(msg.get("content"), sort_keys=True, default=str)
+        except Exception:
+            content_key = repr(msg.get("content"))
+        try:
+            tool_calls_key = json.dumps(msg.get("tool_calls"), sort_keys=True, default=str)
+        except Exception:
+            tool_calls_key = repr(msg.get("tool_calls"))
+        return (
+            msg.get("role"),
+            content_key,
+            msg.get("tool_name"),
+            msg.get("tool_call_id"),
+            tool_calls_key,
+        )
+
+    def _mark_projection_only_messages_for_persistence(self, original_messages: List[Dict], projection_messages: List[Dict]) -> None:
+        """Mark projection rows that must not be written as raw transcript.
+
+        Projection-only compression returns an API view (summaries + fresh tail)
+        while preserving the original raw session.  Later persist paths may be
+        called with ``conversation_history=None`` after the projection shrinks
+        the live ``messages`` list; without a side cursor, that would append the
+        projection/fresh-tail from index 0 into the raw DB.
+
+        Legacy projection-only compressors do not mirror the current turn into
+        the raw DB, so their current-turn rows remain persistable.  The real DAG
+        engine reconciles the full caller transcript inside ``compress()``; in
+        that path every projection row copied from the caller transcript,
+        including the current user message, has already been mirrored and must
+        be skipped.  Assistant/tool rows appended after compression have new
+        object identities and remain persistable.
+        """
+        if not projection_messages:
+            return
+
+        current_turn_idx = getattr(self, "_persist_user_message_idx", None)
+        if not isinstance(current_turn_idx, int) or current_turn_idx < 0:
+            current_turn_idx = len(original_messages)
+        current_turn_idx = min(current_turn_idx, len(original_messages))
+
+        compressor = getattr(self, "context_compressor", None)
+        covered_counts = getattr(compressor, "_last_compress_reconciled_transcript_covered_counts", None)
+        reconciles_raw_transcript = bool(
+            getattr(compressor, "projection_only_compression", False)
+            and callable(getattr(compressor, "reconcile_transcript", None))
+            and getattr(compressor, "_last_compress_reconciled_transcript_covered", False) is True
+        )
+
+        current_tail_counts = {}
+        for msg in original_messages[current_turn_idx:]:
+            if isinstance(msg, dict):
+                sig = self._projection_message_signature(msg)
+                current_tail_counts[sig] = current_tail_counts.get(sig, 0) + 1
+
+        persistable_counts = {}
+        if isinstance(covered_counts, dict):
+            for sig, count in current_tail_counts.items():
+                uncovered = count - int(covered_counts.get(sig, 0) or 0)
+                if uncovered > 0:
+                    persistable_counts[sig] = uncovered
+        elif not reconciles_raw_transcript:
+            persistable_counts = current_tail_counts
+
+        skip_ids = set(getattr(self, "_projection_only_skip_persist_ids", set()) or set())
+        for msg in projection_messages:
+            if not isinstance(msg, dict):
+                continue
+            sig = self._projection_message_signature(msg)
+            count = persistable_counts.get(sig, 0)
+            if count > 0:
+                persistable_counts[sig] = count - 1
+                continue
+            skip_ids.add(id(msg))
+        self._projection_only_skip_persist_ids = skip_ids
+
     def _persist_session(self, messages: List[Dict], conversation_history: List[Dict] = None):
         """Save session state to both JSON log and SQLite on any exit path.
 
@@ -4765,7 +4877,10 @@ class AIAgent:
                 self._ensure_db_session()
             start_idx = len(conversation_history) if conversation_history else 0
             flush_from = max(start_idx, self._last_flushed_db_idx)
+            projection_skip_ids = getattr(self, "_projection_only_skip_persist_ids", set()) or set()
             for msg in messages[flush_from:]:
+                if id(msg) in projection_skip_ids:
+                    continue
                 role = msg.get("role", "unknown")
                 content = msg.get("content")
                 # Persist multimodal tool results as their text summary only —
@@ -10709,11 +10824,50 @@ class AIAgent:
                 pass
 
         try:
-            compressed = self.context_compressor.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic)
+            compressed_result = self.context_compressor.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic)
         except TypeError:
             # Plugin context engine with strict signature that doesn't accept
             # focus_topic — fall back to calling without it.
-            compressed = self.context_compressor.compress(messages, current_tokens=approx_tokens)
+            compressed_result = self.context_compressor.compress(messages, current_tokens=approx_tokens)
+
+        projection_only = bool(getattr(compressed_result, "projection_only", False))
+        preserves_session = bool(getattr(compressed_result, "preserves_session", False))
+        compressed = getattr(compressed_result, "messages", compressed_result)
+        if compressed is None:
+            compressed = []
+        elif not isinstance(compressed, list):
+            compressed = list(compressed)
+        else:
+            compressed = list(compressed)
+        if projection_only and preserves_session:
+            warning = getattr(compressed_result, "warning", None)
+            if warning:
+                self._emit_warning(f"ℹ DAG context fallback: {warning}")
+            todo_snapshot = self._todo_store.format_for_injection()
+            if todo_snapshot:
+                compressed.append({"role": "user", "content": todo_snapshot})
+            self._mark_projection_only_messages_for_persistence(messages, compressed)
+            self._invalidate_system_prompt()
+            new_system_prompt = self._build_system_prompt(system_message)
+            self._cached_system_prompt = new_system_prompt
+            _compressed_est = estimate_request_tokens_rough(
+                compressed,
+                system_prompt=new_system_prompt or "",
+                tools=self.tools or None,
+            )
+            self.context_compressor.last_prompt_tokens = _compressed_est
+            self.context_compressor.last_completion_tokens = 0
+            try:
+                from tools.file_tools import reset_file_dedup
+                reset_file_dedup(task_id)
+            except Exception:
+                pass
+            logger.info(
+                "DAG projection context assembled without session split: session=%s messages=%d->%d tokens=~%s",
+                self.session_id or "none", _pre_msg_count, len(compressed),
+                f"{_compressed_est:,}",
+            )
+            return compressed, new_system_prompt
 
         summary_error = getattr(self.context_compressor, "_last_summary_error", None)
         if summary_error:
