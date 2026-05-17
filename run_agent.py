@@ -10679,6 +10679,12 @@ class AIAgent:
         """
         return self.api_mode != "codex_responses"
 
+    def _mark_context_pressure_dirty(self, reason: str) -> None:
+        """Invalidate provider-exact prompt-token state after local mutation."""
+        _compressor = getattr(self, "context_compressor", None)
+        if _compressor and hasattr(_compressor, "_mark_transcript_dirty"):
+            _compressor._mark_transcript_dirty(reason)
+
     def _compress_context(self, messages: list, system_message: str, *, approx_tokens: int = None, task_id: str = "default", focus_topic: str = None) -> tuple:
         """Compress conversation context and split the session in SQLite.
 
@@ -10841,7 +10847,9 @@ class AIAgent:
             system_prompt=new_system_prompt or "",
             tools=self.tools or None,
         )
-        self.context_compressor.last_prompt_tokens = _compressed_est
+        self.context_compressor.projected_prompt_tokens = _compressed_est
+        self.context_compressor.projected_prompt_tokens_source = "estimated_post_compression"
+        self.context_compressor._mark_transcript_dirty("post_compression")
         self.context_compressor.last_completion_tokens = 0
 
         # Clear the file-read dedup cache.  After compression the original
@@ -12329,6 +12337,7 @@ class AIAgent:
         # Add user message
         user_msg = {"role": "user", "content": user_message}
         messages.append(user_msg)
+        self._mark_context_pressure_dirty("user_message_appended")
         current_turn_user_idx = len(messages) - 1
         self._persist_user_message_idx = current_turn_user_idx
         
@@ -13753,6 +13762,7 @@ class AIAgent:
                                     active_system_prompt = _sanitized_system
                                     self._cached_system_prompt = _sanitized_system
                                     _system_sanitized = True
+                                    self._mark_context_pressure_dirty("active_system_prompt_swapped")
                             if isinstance(getattr(self, "ephemeral_system_prompt", None), str):
                                 _sanitized_ephemeral = _strip_non_ascii(self.ephemeral_system_prompt)
                                 if _sanitized_ephemeral != self.ephemeral_system_prompt:
@@ -15118,6 +15128,7 @@ class AIAgent:
                                 "tool_call_id": tc.id,
                                 "content": content,
                             })
+                        self._mark_context_pressure_dirty("assistant_turn_committed")
                         continue
                     # Reset retry counter on successful tool call validation
                     self._invalid_tool_retries = 0
@@ -15210,6 +15221,7 @@ class AIAgent:
                                     "tool_call_id": tc.id,
                                     "content": tool_result,
                                 })
+                            self._mark_context_pressure_dirty("assistant_turn_committed")
                             continue
                     
                     # Reset retry counter on successful JSON validation
@@ -15279,6 +15291,7 @@ class AIAgent:
                     self._post_tool_empty_retried = False
 
                     messages.append(assistant_msg)
+                    self._mark_context_pressure_dirty("assistant_turn_committed")
                     self._emit_interim_assistant_message(assistant_msg)
 
                     # Close any open streaming display (response box, reasoning
@@ -15294,6 +15307,7 @@ class AIAgent:
                             pass
 
                     self._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+                    self._mark_context_pressure_dirty("tool_execution_batch_completed")
 
                     if self._tool_guardrail_halt_decision is not None:
                         decision = self._tool_guardrail_halt_decision
@@ -15340,21 +15354,11 @@ class AIAgent:
                     # a session can grow unbounded after disconnects because
                     # should_compress(0) never fires.  (#2153)
                     _compressor = self.context_compressor
-                    if _compressor.last_prompt_tokens > 0:
-                        # Only use prompt_tokens — completion/reasoning
-                        # tokens don't consume context window space.
-                        # Thinking models (GLM-5.1, QwQ, DeepSeek R1)
-                        # inflate completion_tokens with reasoning,
-                        # causing premature compression.  (#12026)
-                        _real_tokens = _compressor.last_prompt_tokens
-                    else:
-                        # Include tool schemas — with 50+ tools enabled
-                        # these add 20-30K tokens the messages-only
-                        # estimate misses, which can skip compression
-                        # past the configured threshold (#14695).
-                        _real_tokens = estimate_request_tokens_rough(
-                            messages, tools=self.tools or None
-                        )
+                    _real_tokens, _tokens_source = _compressor.get_current_request_pressure(
+                        messages=messages,
+                        system_prompt=active_system_prompt or "",
+                        tools=self.tools or [],
+                    )
 
                     if self.compression_enabled and _compressor.should_compress(_real_tokens):
                         self._safe_print("  ⟳ compacting context…")
@@ -15701,6 +15705,7 @@ class AIAgent:
                         messages.pop()
 
                     messages.append(final_msg)
+                    self._mark_context_pressure_dirty("assistant_turn_committed")
                     
                     _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
                     if not self.quiet_mode:
