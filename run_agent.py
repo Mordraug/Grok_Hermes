@@ -68,6 +68,7 @@ from urllib.parse import urlparse, parse_qs, urlunparse
 from datetime import datetime
 from pathlib import Path
 
+from agent.client_headers import get_model_custom_headers, merge_default_headers
 from hermes_constants import get_hermes_home
 
 
@@ -1238,6 +1239,8 @@ class AIAgent:
         checkpoint_max_total_size_mb: int = 500,
         checkpoint_max_file_size_mb: int = 10,
         pass_session_id: bool = False,
+        persist_session: bool = True,
+        default_headers: Dict[str, str] = None,
     ):
         """
         Initialize the AI Agent.
@@ -1317,6 +1320,7 @@ class AIAgent:
         self.load_soul_identity = load_soul_identity
         self.pass_session_id = pass_session_id
         self._credential_pool = credential_pool
+        self._default_headers = default_headers  # provider-specific headers from runtime
         self.log_prefix_chars = log_prefix_chars
         self.log_prefix = f"{log_prefix} " if log_prefix else ""
         # Store effective base URL for feature detection (prompt caching, reasoning, etc.)
@@ -1655,7 +1659,7 @@ class AIAgent:
                 # the third-party identity-injection bug.
                 from agent.anthropic_adapter import _is_oauth_token as _is_oat
                 self._is_anthropic_oauth = _is_oat(effective_key) if _is_native_anthropic else False
-                self._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout)
+                self._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout, default_headers=self._default_headers)
                 # No OpenAI client needed for Anthropic mode
                 self.client = None
                 self._client_kwargs = {}
@@ -1690,6 +1694,7 @@ class AIAgent:
                 _gr_label = " + Guardrails" if self._bedrock_guardrail_config else ""
                 print(f"🤖 AI Agent initialized with model: {self.model} (AWS Bedrock, {self._bedrock_region}{_gr_label})")
         else:
+            custom_headers = get_model_custom_headers()
             if api_key and base_url:
                 # Explicit credentials from CLI/gateway — construct directly.
                 # The runtime provider resolver already handled auth for us.
@@ -1747,6 +1752,18 @@ class AIAgent:
                             client_kwargs["default_headers"] = dict(_ph.default_headers)
                     except Exception:
                         pass
+                if custom_headers:
+                    client_kwargs["default_headers"] = merge_default_headers(
+                        client_kwargs.get("default_headers"),
+                        custom_headers,
+                    )
+                # Merge provider-specific headers passed via __init__ (e.g. from
+                # custom_providers[].custom_headers or gateway runtime resolution).
+                if self._default_headers:
+                    client_kwargs["default_headers"] = merge_default_headers(
+                        client_kwargs.get("default_headers"),
+                        self._default_headers,
+                    )
             else:
                 # No explicit creds — use the centralized provider router
                 from agent.auxiliary_client import resolve_provider_client
@@ -1768,6 +1785,12 @@ class AIAgent:
                         _routed_headers = getattr(_routed_client, "_default_headers", None)
                     if _routed_headers:
                         client_kwargs["default_headers"] = dict(_routed_headers)
+                    elif custom_headers:
+                        client_kwargs["default_headers"] = dict(custom_headers)
+                    # Merge provider-specific headers passed via __init__.
+                    if self._default_headers:
+                        _existing = client_kwargs.get("default_headers") or {}
+                        client_kwargs["default_headers"] = {**_existing, **self._default_headers}
                 else:
                     # When the user explicitly chose a non-OpenRouter provider
                     # but no credentials were found, fail fast with a clear
@@ -2387,6 +2410,7 @@ class AIAgent:
                 base_url=self.base_url,
                 api_key=getattr(self, "api_key", ""),
                 provider=self.provider,
+                default_headers=getattr(self, "_default_headers", None),
             )
             if not self.quiet_mode:
                 logger.info("Using context engine: %s", _selected_engine.name)
@@ -2404,6 +2428,7 @@ class AIAgent:
                 config_context_length=_config_context_length,
                 provider=self.provider,
                 api_mode=self.api_mode,
+                default_headers=getattr(self, "_default_headers", None),
             )
         self.compression_enabled = compression_enabled
 
@@ -2674,11 +2699,14 @@ class AIAgent:
                         api_key=getattr(self, "api_key", ""),
                         provider=self.provider,
                         api_mode=self.api_mode,
+                        default_headers=getattr(self, "_default_headers", None),
                     )
         except Exception as err:
             logger.debug("LM Studio preload skipped: %s", err)
 
-    def switch_model(self, new_model, new_provider, api_key='', base_url='', api_mode=''):
+    _DEFAULT_HEADERS_UNSET = object()
+
+    def switch_model(self, new_model, new_provider, api_key='', base_url='', api_mode='', default_headers=_DEFAULT_HEADERS_UNSET):
         """Switch the model/provider in-place for a live agent.
 
         Called by the /model command handlers (CLI and gateway) after
@@ -2697,6 +2725,9 @@ class AIAgent:
         # ── Determine api_mode if not provided ──
         if not api_mode:
             api_mode = determine_api_mode(new_provider, base_url)
+
+        if default_headers is not self._DEFAULT_HEADERS_UNSET:
+            self._default_headers = default_headers if isinstance(default_headers, dict) and default_headers else None
 
         # Defense-in-depth: ensure OpenCode base_url doesn't carry a trailing
         # /v1 into the anthropic_messages client, which would cause the SDK to
@@ -2754,6 +2785,7 @@ class AIAgent:
             self._anthropic_client = build_anthropic_client(
                 effective_key, self._anthropic_base_url,
                 timeout=get_provider_request_timeout(self.provider, self.model),
+                default_headers=getattr(self, "_default_headers", None),
             )
             self._is_anthropic_oauth = _is_oauth_token(effective_key) if _is_native_anthropic else False
             self.client = None
@@ -2768,6 +2800,7 @@ class AIAgent:
             _sm_timeout = get_provider_request_timeout(self.provider, self.model)
             if _sm_timeout is not None:
                 self._client_kwargs["timeout"] = _sm_timeout
+            self._apply_client_headers_for_base_url(str(effective_base or ""))
             self.client = self._create_openai_client(
                 dict(self._client_kwargs),
                 reason="switch_model",
@@ -2815,6 +2848,7 @@ class AIAgent:
                 api_key=getattr(self, "api_key", ""),
                 provider=self.provider,
                 api_mode=self.api_mode,
+                default_headers=getattr(self, "_default_headers", None),
             )
 
         # ── Invalidate cached system prompt so it rebuilds next turn ──
@@ -2837,6 +2871,7 @@ class AIAgent:
             "compressor_provider": getattr(_cc, "provider", self.provider) if _cc else self.provider,
             "compressor_context_length": _cc.context_length if _cc else 0,
             "compressor_threshold_tokens": _cc.threshold_tokens if _cc else 0,
+            "compressor_default_headers": getattr(_cc, "default_headers", None) if _cc else None,
         }
         if api_mode == "anthropic_messages":
             self._primary_runtime.update({
@@ -3268,6 +3303,7 @@ class AIAgent:
             "base_url": getattr(self, "base_url", "") or "",
             "api_key": getattr(self, "api_key", "") or "",
             "api_mode": getattr(self, "api_mode", "") or "",
+            "default_headers": getattr(self, "_default_headers", None),
         }
 
     def _check_compression_model_feasibility(self) -> None:
@@ -4395,6 +4431,7 @@ class AIAgent:
                         api_mode=_parent_api_mode,
                         base_url=_parent_runtime.get("base_url") or None,
                         api_key=_parent_runtime.get("api_key") or None,
+                        default_headers=_parent_runtime.get("default_headers") or None,
                         credential_pool=getattr(self, "_credential_pool", None),
                         parent_session_id=self.session_id,
                     )
@@ -7434,8 +7471,12 @@ class AIAgent:
         self.base_url = base_url.strip().rstrip("/")
         self._client_kwargs["api_key"] = self.api_key
         self._client_kwargs["base_url"] = self.base_url
-        # Nous requests should not inherit OpenRouter-only attribution headers.
+        # Nous requests should not inherit OpenRouter-only attribution headers,
+        # but preserve user-configured custom headers (model.custom_headers).
+        _nous_user_headers = get_model_custom_headers()
         self._client_kwargs.pop("default_headers", None)
+        if _nous_user_headers:
+            self._client_kwargs["default_headers"] = _nous_user_headers
 
         if not self._replace_primary_openai_client(reason="nous_credential_refresh"):
             return False
@@ -7514,6 +7555,7 @@ class AIAgent:
                 new_token,
                 getattr(self, "_anthropic_base_url", None),
                 timeout=get_provider_request_timeout(self.provider, self.model),
+                default_headers=self._default_headers,
             )
         except Exception as exc:
             logger.warning("Failed to rebuild Anthropic client after credential refresh: %s", exc)
@@ -7571,6 +7613,24 @@ class AIAgent:
             else:
                 self._client_kwargs.pop("default_headers", None)
 
+        # Always merge user-configured custom headers (model.custom_headers
+        # from config.yaml) and provider-specific headers (e.g. from
+        # custom_providers[].custom_headers).  Without this, credential rotation
+        # via _swap_credential() drops custom headers, causing subagents
+        # that share a credential pool to lose them.
+        _custom = get_model_custom_headers()
+        if _custom:
+            self._client_kwargs["default_headers"] = merge_default_headers(
+                self._client_kwargs.get("default_headers"),
+                _custom,
+            )
+        _dh = getattr(self, "_default_headers", None)
+        if _dh:
+            self._client_kwargs["default_headers"] = merge_default_headers(
+                self._client_kwargs.get("default_headers"),
+                _dh,
+            )
+
     def _swap_credential(self, entry) -> None:
         runtime_key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
         runtime_base = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None) or self.base_url
@@ -7588,6 +7648,7 @@ class AIAgent:
             self._anthropic_client = build_anthropic_client(
                 runtime_key, runtime_base,
                 timeout=get_provider_request_timeout(self.provider, self.model),
+                default_headers=self._default_headers,
             )
             self._is_anthropic_oauth = _is_oauth_token(runtime_key) if self.provider == "anthropic" else False
             self.api_key = runtime_key
@@ -7754,6 +7815,7 @@ class AIAgent:
                 self._anthropic_api_key,
                 getattr(self, "_anthropic_base_url", None),
                 timeout=get_provider_request_timeout(self.provider, self.model),
+                default_headers=getattr(self, "_default_headers", None),
                 drop_context_1m_beta=_drop_1m,
             )
 
@@ -9130,6 +9192,7 @@ class AIAgent:
                 self._anthropic_base_url = fb_base_url
                 self._anthropic_client = build_anthropic_client(
                     effective_key, self._anthropic_base_url, timeout=_fb_timeout,
+                    default_headers=self._default_headers,
                 )
                 self._is_anthropic_oauth = _is_oauth_token(effective_key) if fb_provider == "anthropic" else False
                 self.client = None
@@ -9194,6 +9257,7 @@ class AIAgent:
                     base_url=self.base_url,
                     api_key=getattr(self, "api_key", ""),
                     provider=self.provider,
+                    default_headers=getattr(self, "_default_headers", None),
                 )
 
             self._emit_status(
@@ -9263,6 +9327,7 @@ class AIAgent:
                 self._anthropic_client = build_anthropic_client(
                     rt["anthropic_api_key"], rt["anthropic_base_url"],
                     timeout=get_provider_request_timeout(self.provider, self.model),
+                    default_headers=self._default_headers,
                 )
                 self._is_anthropic_oauth = rt["is_anthropic_oauth"]
                 self.client = None
@@ -9281,6 +9346,7 @@ class AIAgent:
                 base_url=rt["compressor_base_url"],
                 api_key=rt["compressor_api_key"],
                 provider=rt["compressor_provider"],
+                default_headers=rt.get("compressor_default_headers"),
             )
 
             # ── Reset fallback chain for the new turn ──
@@ -9362,6 +9428,7 @@ class AIAgent:
                 self._anthropic_client = build_anthropic_client(
                     rt["anthropic_api_key"], rt["anthropic_base_url"],
                     timeout=get_provider_request_timeout(self.provider, self.model),
+                    default_headers=self._default_headers,
                 )
                 self._is_anthropic_oauth = rt["is_anthropic_oauth"]
                 self.client = None
@@ -14266,6 +14333,7 @@ class AIAgent:
                                 base_url=self.base_url,
                                 api_key=getattr(self, "api_key", ""),
                                 provider=self.provider,
+                                default_headers=getattr(self, "_default_headers", None),
                             )
                             # Context probing flags — only set on built-in
                             # compressor (plugin engines manage their own).
@@ -14542,6 +14610,7 @@ class AIAgent:
                                 base_url=self.base_url,
                                 api_key=getattr(self, "api_key", ""),
                                 provider=self.provider,
+                                default_headers=getattr(self, "_default_headers", None),
                             )
                             # Context probing flags — only set on built-in
                             # compressor (plugin engines manage their own).

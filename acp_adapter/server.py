@@ -1370,6 +1370,7 @@ class HermesACPAgent(acp.Agent):
         if final_response:
             try:
                 from agent.title_generator import maybe_auto_title
+                agent = state.agent
 
                 maybe_auto_title(
                     self.session_manager._get_db(),
@@ -1377,6 +1378,14 @@ class HermesACPAgent(acp.Agent):
                     user_text,
                     final_response,
                     state.history,
+                    main_runtime={
+                        "model": getattr(agent, "model", None),
+                        "provider": getattr(agent, "provider", None),
+                        "base_url": getattr(agent, "base_url", None),
+                        "api_key": getattr(agent, "api_key", None),
+                        "api_mode": getattr(agent, "api_mode", None),
+                        "default_headers": getattr(agent, "_default_headers", None),
+                    } if agent else None,
                 )
             except Exception:
                 logger.debug("Failed to auto-title ACP session %s", session_id, exc_info=True)
