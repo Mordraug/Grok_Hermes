@@ -33,6 +33,34 @@ def test_restart_notification_pending_true_with_marker(tmp_path, monkeypatch):
     assert gateway_run._restart_notification_pending() is True
 
 
+def test_home_channel_startup_notification_skipped_on_cold_start_by_default():
+    runner, _adapter = make_restart_runner()
+
+    assert runner._should_send_home_channel_startup_notifications(
+        restart_notification_pending=False,
+        delivered_restart_target=None,
+    ) is False
+
+
+def test_home_channel_startup_notification_runs_on_restart_marker():
+    runner, _adapter = make_restart_runner()
+
+    assert runner._should_send_home_channel_startup_notifications(
+        restart_notification_pending=True,
+        delivered_restart_target=None,
+    ) is True
+
+
+def test_home_channel_startup_notification_runs_on_opt_in_cold_start():
+    runner, _adapter = make_restart_runner()
+    runner.config.gateway_startup_notification = True
+
+    assert runner._should_send_home_channel_startup_notifications(
+        restart_notification_pending=False,
+        delivered_restart_target=None,
+    ) is True
+
+
 # ── _handle_restart_command writes .restart_notify.json ──────────────────
 
 
