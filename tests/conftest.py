@@ -687,6 +687,7 @@ def _live_system_guard(request, monkeypatch):
 
     import os as _os
     import shlex as _shlex
+    import shutil as _shutil
     import subprocess as _subprocess
 
     test_pid = _os.getpid()
@@ -856,9 +857,24 @@ def _live_system_guard(request, monkeypatch):
                 "intentional."
             )
 
+    def _missing_systemctl_result(cmd):
+        cmd_str = _cmd_to_string(cmd)
+        if "systemctl" not in cmd_str or _shutil.which("systemctl") is not None:
+            return None
+        return _subprocess.CompletedProcess(
+            cmd,
+            127,
+            "",
+            "systemctl is not available on this system\n",
+        )
+
     def _wrap_subprocess(name, real):
         def _guarded(cmd, *args, **kwargs):
             _check_subprocess_cmd(name, cmd)
+            if name == "run":
+                missing_systemctl = _missing_systemctl_result(cmd)
+                if missing_systemctl is not None:
+                    return missing_systemctl
             return real(cmd, *args, **kwargs)
         _guarded.__name__ = f"_guarded_{name}"
         # Make the wrapper subscriptable like the wrapped callable when

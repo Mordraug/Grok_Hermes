@@ -3604,12 +3604,15 @@ class AIAgent:
         Also detects Kimi models served through third-party providers (e.g.
         ollama-cloud) by matching ``kimi`` in the model name.
         """
+        provider = (self.provider or "").lower()
+        model = (self.model or "").lower()
+        aggregator_providers = {"openrouter", "nous"}
         return (
-            self.provider in {"kimi-coding", "kimi-coding-cn"}
+            provider in {"kimi-coding", "kimi-coding-cn"}
             or base_url_host_matches(self.base_url, "api.kimi.com")
             or base_url_host_matches(self.base_url, "moonshot.ai")
             or base_url_host_matches(self.base_url, "moonshot.cn")
-            or "kimi" in (self.model or "").lower()
+            or (provider not in aggregator_providers and "kimi" in model)
         )
 
     def _needs_deepseek_tool_reasoning(self) -> bool:
