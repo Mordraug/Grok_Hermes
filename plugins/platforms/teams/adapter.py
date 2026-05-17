@@ -67,8 +67,10 @@ try:
     from microsoft_teams.cards import AdaptiveCard, ExecuteAction, TextBlock
 
     TEAMS_SDK_AVAILABLE = True
-except ImportError:
+    TEAMS_IMPORT_ERROR = None
+except ImportError as _teams_import_err:
     TEAMS_SDK_AVAILABLE = False
+    TEAMS_IMPORT_ERROR = str(_teams_import_err)
     ClientOptions = None  # type: ignore[assignment,misc]
     App = None  # type: ignore[assignment,misc]
     ActivityContext = None  # type: ignore[assignment,misc]
@@ -392,6 +394,23 @@ class _AiohttpBridgeAdapter:
 
 def check_requirements() -> bool:
     """Return True when all Teams dependencies and credentials are present."""
+    if not TEAMS_SDK_AVAILABLE and TEAMS_IMPORT_ERROR:
+        import sys as _sys
+        if _sys.version_info < (3, 12):
+            logger.warning(
+                "Microsoft Teams platform requires Python >= 3.12; "
+                "current version is %d.%d.%d. "
+                "Upgrade the Hermes venv to Python 3.12+ to use Teams.",
+                _sys.version_info.major,
+                _sys.version_info.minor,
+                _sys.version_info.micro,
+            )
+        else:
+            logger.warning(
+                "Microsoft Teams SDK import failed: %s. "
+                "Run: pip install microsoft-teams-apps aiohttp",
+                TEAMS_IMPORT_ERROR,
+            )
     return TEAMS_SDK_AVAILABLE and AIOHTTP_AVAILABLE
 
 
