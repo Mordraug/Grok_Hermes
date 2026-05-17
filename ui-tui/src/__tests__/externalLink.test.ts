@@ -30,6 +30,19 @@ describe('external link helpers', () => {
     ).toBe('From Fajardo Icacos Island Full Day Catamaran Trip')
   })
 
+  it('skips generic trailing segments and surfaces a meaningful preceding slug', () => {
+    // Without the generic skip, this would render as just "Status" — hiding which user/tweet.
+    expect(urlSlugTitleLabel('https://x.com/OpenAI/status/1234567890')).toBe('OpenAI')
+  })
+
+  it('falls back to host+path when every slug segment is generic or too short', () => {
+    // Google OAuth path: every segment is generic ("auth", "oauth2") or single-char ("o").
+    // Falling through to hostPathLabel keeps the destination visible instead of returning "Auth".
+    expect(urlSlugTitleLabel('https://accounts.google.com/o/oauth2/auth')).toBe('accounts.google.com/o/oauth2/auth')
+    // HN item links: "item" alone is generic; the meaningful id is in the query string.
+    expect(urlSlugTitleLabel('https://news.ycombinator.com/item')).toBe('news.ycombinator.com/item')
+  })
+
   it('normalizes scheme-less links', () => {
     expect(normalizeExternalUrl(' expedia.com/things-to-do/puerto-rico-el-yunque ')).toBe(
       'https://expedia.com/things-to-do/puerto-rico-el-yunque'
