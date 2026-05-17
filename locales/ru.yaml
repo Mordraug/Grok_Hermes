@@ -541,6 +541,8 @@ gateway:
   model_no_response: ⚠️ The model returned no response after processing tool results.
     This can happen with some models — try again or rephrase your question.
   still_working: ⏳ Still working... ({elapsed} min elapsed{status_detail})
+  shutdown_notice: ⚠️ Gateway shutting down — Your current task will be interrupted.
+  restart_notice: ⚠️ Gateway restarting — Your current task will be interrupted. Send any message after restart and I'll try to resume where you left off.
 run_agent:
   compacting_context: 🗜️ Compacting context — summarizing earlier conversation so
     I can continue...
@@ -549,6 +551,8 @@ run_agent:
   stream_reconnect: ⚠️ {provider} stream {kind} ({error_type}){suffix} — reconnecting,
     retry {attempt}/{max_attempts}
   auxiliary_failed: '⚠ Auxiliary {task} failed: {detail}'
+  aux_task_background_review: background review
+  aux_task_title_generation: title generation
   self_improvement_review: '💾 Self-improvement review: {summary}'
   empty_malformed_response: ⚠️ Empty/malformed response — switching to fallback...
   max_retries_invalid_try_fallback: ⚠️ Max retries ({max_retries}) for invalid responses

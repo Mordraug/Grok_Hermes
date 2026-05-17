@@ -486,11 +486,15 @@ gateway:
   interrupting_current_task: ⚡ 正在中断当前任务{status_detail}。我会尽快回复你的消息。
   model_no_response: ⚠️ 模型在处理工具结果后未返回响应。某些模型可能出现此情况 — 请重试或换个方式提问。
   still_working: ⏳ 仍在工作中... ({elapsed} 分钟{status_detail})
+  shutdown_notice: ⚠️ 网关正在关闭 — 当前任务将被中断。
+  restart_notice: ⚠️ 网关正在重启 — 当前任务将被中断。重启后发送任意消息，我将尝试从中断处恢复。
 run_agent:
   compacting_context: 🗜️ 正在压缩上下文 — 总结之前的对话以便继续...
   preflight_compression: '📦 预检压缩: ~{tokens} tokens >= {threshold} 阈值。可能需要一些时间。'
   stream_reconnect: ⚠️ {provider} 流 {kind} ({error_type}){suffix} — 重新连接中, 重试 {attempt}/{max_attempts}
   auxiliary_failed: '⚠ 辅助任务 {task} 失败: {detail}'
+  aux_task_background_review: 后台审核
+  aux_task_title_generation: 标题生成
   self_improvement_review: '💾 自我改进审查: {summary}'
   empty_malformed_response: ⚠️ 空/格式异常响应 — 切换到备用提供商...
   max_retries_invalid_try_fallback: ⚠️ 已达最大重试次数({max_retries})，响应无效 — 尝试备用提供商...

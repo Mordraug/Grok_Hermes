@@ -3213,6 +3213,12 @@ class AIAgent:
         except Exception:
             pass
 
+    # Map auxiliary task names to i18n keys for user-visible translation.
+    _AUX_TASK_I18N: dict[str, str] = {
+        "background review": "run_agent.aux_task_background_review",
+        "title generation": "run_agent.aux_task_title_generation",
+    }
+
     def _emit_auxiliary_failure(self, task: str, exc: BaseException) -> None:
         """Surface a compact warning for failed auxiliary work."""
         try:
@@ -3222,7 +3228,9 @@ class AIAgent:
         detail = (detail or exc.__class__.__name__).strip()
         if len(detail) > 220:
             detail = detail[:217].rstrip() + "..."
-        self._emit_warning(t("run_agent.auxiliary_failed", task=task, detail=detail))
+        task_key = self._AUX_TASK_I18N.get(task)
+        task_display = t(task_key) if task_key else task
+        self._emit_warning(t("run_agent.auxiliary_failed", task=task_display, detail=detail))
 
     def _current_main_runtime(self) -> Dict[str, str]:
         """Return the live main runtime for session-scoped auxiliary routing."""

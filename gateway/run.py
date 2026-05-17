@@ -2803,14 +2803,10 @@ class GatewayRunner:
         """
         active = self._snapshot_running_agents()
 
-        action = "restarting" if self._restart_requested else "shutting down"
-        hint = (
-            "Your current task will be interrupted. "
-            "Send any message after restart and I'll try to resume where you left off."
-            if self._restart_requested
-            else "Your current task will be interrupted."
-        )
-        msg = f"⚠️ Gateway {action} — {hint}"
+        if self._restart_requested:
+            msg = t("gateway.restart_notice")
+        else:
+            msg = t("gateway.shutdown_notice")
 
         notified: set[tuple[str, str, Optional[str]]] = set()
         for session_key in active:
