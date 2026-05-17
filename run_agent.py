@@ -3617,9 +3617,17 @@ class AIAgent:
             and (eff_provider == "anthropic" or base_url_hostname(eff_base_url) == "api.anthropic.com")
         )
 
+        # Kimi / Moonshot family via OpenRouter: same cache_control wire format
+        # as Claude on OpenRouter (envelope layout).  Without this branch
+        # moonshotai/kimi-k2.6 falls through to (False, False), serving ~1%
+        # cache hits on 64K-token prompts and re-billing the full prompt on
+        # every turn.  Observed within-turn progression with cache enabled:
+        # 1% → 67% → 84% → 97% (#25970).
+        is_kimi = "kimi" in model_lower or "moonshot" in model_lower
+
         if is_native_anthropic:
             return True, True
-        if (is_openrouter or is_nous_portal) and is_claude:
+        if (is_openrouter or is_nous_portal) and (is_claude or is_kimi):
             return True, False
         # Nous Portal Qwen (e.g. qwen3.6-plus) takes the same envelope-layout
         # cache_control path as Portal Claude. Portal proxies to OpenRouter
