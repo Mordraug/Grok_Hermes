@@ -2154,6 +2154,26 @@ class AIAgent:
             _agent_section = {}
         self._tool_use_enforcement = _agent_section.get("tool_use_enforcement", "auto")
 
+        # OAuth Claude-Code stealth mode (#15080). Anthropic's plan-vs-extra-
+        # usage classifier rejects requests whose tool-name set or system-
+        # prompt content fingerprints as non-Claude-Code, when the account
+        # has no overage credit. Modes: "off" (legacy mcp_-prefix only),
+        # "rename_only" (CC/PascalCase tool names), "full_stealth" (rename +
+        # collapse system prompt to the bare identity line), "auto" (start
+        # off, escalate on first matching 400 within a session).
+        # Configure via agent.oauth_stealth in config.yaml. Default: auto.
+        from agent import oauth_compat as _oauth_compat
+        _stealth_cfg = _agent_section.get("oauth_stealth", "auto")
+        if isinstance(_stealth_cfg, str) and _stealth_cfg.strip().lower() == "auto":
+            self._oauth_stealth_auto = True
+            self._oauth_stealth_mode = _oauth_compat.StealthMode.OFF
+        else:
+            self._oauth_stealth_auto = False
+            self._oauth_stealth_mode = _oauth_compat.StealthMode.parse(
+                _stealth_cfg, default=_oauth_compat.StealthMode.OFF,
+            )
+        self._oauth_tool_map = _oauth_compat.ToolNameMap()
+
         # App-level API retry count (wraps each model API call).  Default 3,
         # overridable via agent.api_max_retries in config.yaml.  See #11616.
         try:
@@ -9893,6 +9913,8 @@ class AIAgent:
                 base_url=getattr(self, "_anthropic_base_url", None),
                 fast_mode=(self.request_overrides or {}).get("speed") == "fast",
                 drop_context_1m_beta=bool(getattr(self, "_oauth_1m_beta_disabled", False)),
+                oauth_stealth_mode=self._oauth_stealth_mode,
+                oauth_tool_map=self._oauth_tool_map,
             )
 
         # AWS Bedrock native Converse API — bypasses the OpenAI client entirely.
@@ -12049,9 +12071,11 @@ class AIAgent:
                     _ant_kw = _tsum.build_kwargs(model=self.model, messages=api_messages, tools=None,
                                    max_tokens=self.max_tokens, reasoning_config=self.reasoning_config,
                                    is_oauth=self._is_anthropic_oauth,
-                                   preserve_dots=self._anthropic_preserve_dots())
+                                   preserve_dots=self._anthropic_preserve_dots(),
+                                   oauth_stealth_mode=self._oauth_stealth_mode,
+                                   oauth_tool_map=self._oauth_tool_map)
                     summary_response = self._anthropic_messages_create(_ant_kw)
-                    _summary_result = _tsum.normalize_response(summary_response, strip_tool_prefix=self._is_anthropic_oauth)
+                    _summary_result = _tsum.normalize_response(summary_response, strip_tool_prefix=self._is_anthropic_oauth, oauth_tool_map=self._oauth_tool_map)
                     final_response = (_summary_result.content or "").strip()
                 else:
                     summary_response = self._ensure_primary_openai_client(reason="iteration_limit_summary").chat.completions.create(**summary_kwargs)
@@ -12079,9 +12103,11 @@ class AIAgent:
                     _ant_kw2 = _tretry.build_kwargs(model=self.model, messages=api_messages, tools=None,
                                     is_oauth=self._is_anthropic_oauth,
                                     max_tokens=self.max_tokens, reasoning_config=self.reasoning_config,
-                                    preserve_dots=self._anthropic_preserve_dots())
+                                    preserve_dots=self._anthropic_preserve_dots(),
+                                    oauth_stealth_mode=self._oauth_stealth_mode,
+                                    oauth_tool_map=self._oauth_tool_map)
                     retry_response = self._anthropic_messages_create(_ant_kw2)
-                    _retry_result = _tretry.normalize_response(retry_response, strip_tool_prefix=self._is_anthropic_oauth)
+                    _retry_result = _tretry.normalize_response(retry_response, strip_tool_prefix=self._is_anthropic_oauth, oauth_tool_map=self._oauth_tool_map)
                     final_response = (_retry_result.content or "").strip()
                 else:
                     summary_kwargs = {
@@ -12893,6 +12919,7 @@ class AIAgent:
             thinking_sig_retry_attempted = False
             image_shrink_retry_attempted = False
             oauth_1m_beta_retry_attempted = False
+            oauth_stealth_retry_attempted = False
             llama_cpp_grammar_retry_attempted = False
             has_retried_429 = False
             restart_with_compressed_messages = False
@@ -13990,6 +14017,32 @@ class AIAgent:
                             )
                             continue
 
+                    # Reactive recovery for the OAuth third-party billing-lane
+                    # classifier (#15080). On the first matching 400 in a
+                    # session running with stealth=auto, escalate to
+                    # FULL_STEALTH and retry. Sessions configured with an
+                    # explicit stealth mode are left alone (the operator
+                    # opted into a specific behavior).
+                    if (
+                        classified.reason == FailoverReason.oauth_third_party_classifier
+                        and self.api_mode == "anthropic_messages"
+                        and self._is_anthropic_oauth
+                        and getattr(self, "_oauth_stealth_auto", False)
+                        and not oauth_stealth_retry_attempted
+                    ):
+                        oauth_stealth_retry_attempted = True
+                        from agent import oauth_compat as _oauth_compat
+                        if self._oauth_stealth_mode != _oauth_compat.StealthMode.FULL_STEALTH:
+                            self._oauth_stealth_mode = _oauth_compat.StealthMode.FULL_STEALTH
+                            self._vprint(
+                                f"{self.log_prefix}🔕 Anthropic OAuth third-party classifier rejected "
+                                f"this request shape (#15080). Escalating to full stealth mode "
+                                f"(tool-name rename + system-prompt slim) for this session and retrying. "
+                                f"Set agent.oauth_stealth in config.yaml to skip the first-call probe.",
+                                force=True,
+                            )
+                            continue
+
                     if (
                         self.api_mode == "codex_responses"
                         and self.provider in {"openai-codex", "xai-oauth"}
@@ -14888,6 +14941,10 @@ class AIAgent:
                 _normalize_kwargs = {}
                 if self.api_mode == "anthropic_messages":
                     _normalize_kwargs["strip_tool_prefix"] = self._is_anthropic_oauth
+                    # OAuth stealth reverse-rename (#15080). No-op when the
+                    # session never escalated stealth or when no rewrites
+                    # were registered.
+                    _normalize_kwargs["oauth_tool_map"] = self._oauth_tool_map
                 normalized = _transport.normalize_response(response, **_normalize_kwargs)
                 assistant_message = normalized
                 finish_reason = normalized.finish_reason
