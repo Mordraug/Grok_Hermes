@@ -15814,6 +15814,33 @@ class AIAgent:
         # Determine if conversation completed successfully
         completed = final_response is not None and api_call_count < self.max_iterations
 
+        # If running as a kanban worker and the task completed normally
+        # (text response, not iteration exhaustion), mark the task as complete
+        # so the dispatcher does not count it as a protocol violation.
+        # The exhaustion path (kanban_block) is handled above in the
+        # _handle_max_iterations branch.
+        if completed:
+            _kanban_task_complete = os.environ.get("HERMES_KANBAN_TASK")
+            if _kanban_task_complete:
+                try:
+                    handle_function_call(
+                        "kanban_complete",
+                        {
+                            "task_id": _kanban_task_complete,
+                        },
+                        task_id=effective_task_id,
+                    )
+                    logger.info(
+                        "kanban_complete called for task %s after normal completion",
+                        _kanban_task_complete,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to call kanban_complete for task %s",
+                        _kanban_task_complete,
+                        exc_info=True,
+                    )
+
         # Save trajectory if enabled.  ``user_message`` may be a multimodal
         # list of parts; the trajectory format wants a plain string.
         self._save_trajectory(messages, _summarize_user_message_for_log(user_message), completed)
