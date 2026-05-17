@@ -142,6 +142,22 @@ class TestBuildServicePayload:
         # explicit entity_id parameter wins over data["entity_id"]
         assert payload["entity_id"] == "light.a"
 
+    def test_todo_domain_uses_target_object(self):
+        # HA 2023+ requires todo domain to target entities via target object
+        payload = _build_service_payload(
+            entity_id="todo.mylist",
+            data={"status": "needs_action"},
+            domain="todo",
+        )
+        assert payload["target"] == {"entity_id": "todo.mylist"}
+        assert payload["data"]["status"] == "needs_action"
+
+    def test_todo_domain_without_entity_id(self):
+        # No entity_id = no target, no top-level entity_id
+        payload = _build_service_payload(domain="todo", data={"status": "needs_action"})
+        assert "entity_id" not in payload
+        assert "target" not in payload
+        assert payload["status"] == "needs_action"
 
 # ---------------------------------------------------------------------------
 # Service response parsing
