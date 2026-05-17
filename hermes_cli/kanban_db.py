@@ -878,7 +878,16 @@ CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, cre
 CREATE INDEX IF NOT EXISTS idx_events_run            ON task_events(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
+CREATE TABLE IF NOT EXISTS kanban_webhooks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    url        TEXT NOT NULL,
+    events     TEXT NOT NULL DEFAULT 'done,blocked,crashed,timed_out,gave_up',
+    secret     TEXT,
+    created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+CREATE INDEX IF NOT EXISTS idx_webhooks_events       ON kanban_webhooks(events);
 """
 
 
@@ -1168,6 +1177,25 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             (new, old),
         )
 
+    # kanban_webhooks table migration for pre-existing DBs
+    wh_exists = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='kanban_webhooks'"
+    ).fetchone() is not None
+    if not wh_exists:
+        conn.execute(
+            "CREATE TABLE kanban_webhooks ("
+            "    id         INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "    url        TEXT NOT NULL,"
+            "    events     TEXT NOT NULL DEFAULT 'done,blocked,crashed,timed_out,gave_up',"
+            "    secret     TEXT,"
+            "    created_at INTEGER NOT NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_webhooks_events "
+            "ON kanban_webhooks(events)"
+        )
+
 
 @contextlib.contextmanager
 def write_txn(conn: sqlite3.Connection):
@@ -1190,6 +1218,79 @@ def write_txn(conn: sqlite3.Connection):
 # ---------------------------------------------------------------------------
 # ID generation
 # ---------------------------------------------------------------------------
+
+def _board_from_conn(conn: sqlite3.Connection) -> str:
+    """Resolve the board slug that owns this SQLite connection.
+
+    Uses ``PRAGMA database_list`` to discover the on-disk DB path, then
+    reverse-maps it against the standard per-board layout:
+
+    * ``<root>/kanban.db`` → ``default``
+    * ``<root>/kanban/boards/<slug>/kanban.db`` → ``<slug>``
+
+    Falls back to :func:`get_current_board` (with a warning) when the
+    path does not match the expected layout, e.g. a ``HERMES_KANBAN_DB``
+    override pointing outside the kanban home.
+    """
+    import logging
+
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_file = Path(row[2]) if row and row[2] else None
+    if not db_file:
+        return get_current_board()
+
+    try:
+        db_file = db_file.resolve()
+    except OSError:
+        pass
+
+    # Default board back-compat path
+    default_path = kanban_home() / "kanban.db"
+    try:
+        if db_file == default_path.resolve():
+            return DEFAULT_BOARD
+    except OSError:
+        pass
+
+    # Named boards under kanban/boards/<slug>/kanban.db
+    br = boards_root()
+    try:
+        br = br.resolve()
+        if db_file.parent.parent == br and db_file.name == "kanban.db":
+            slug = db_file.parent.name
+            if _BOARD_SLUG_RE.match(slug):
+                return slug
+    except OSError:
+        pass
+
+    # Unusual path (HERMES_KANBAN_DB override, symlink, etc.) — fall back
+    logging.getLogger(__name__).warning(
+        "Cannot reverse-map DB path %s to a board slug; falling back to get_current_board()",
+        db_file,
+    )
+    return get_current_board()
+
+
+def _maybe_fire_webhooks(
+    conn: sqlite3.Connection,
+    event: str,
+    task_id: str,
+    run_id: Optional[int] = None,
+    summary: Optional[str] = None,
+) -> None:
+    """Lazy-import and fire webhooks for a terminal transition."""
+    from hermes_cli import kanban_webhooks as kwh
+    board = _board_from_conn(conn)
+    task_row = conn.execute(
+        "SELECT id, title, assignee, status FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if task_row is None:
+        return
+    task = dict(task_row)
+    task["summary"] = summary
+    kwh.maybe_fire_webhooks(conn, event, board, task, run_id=run_id)
+
 
 def _new_task_id() -> str:
     """Generate a short, URL-safe task id.
@@ -2483,6 +2584,7 @@ def complete_task(
             completed_payload,
             run_id=run_id,
         )
+    _maybe_fire_webhooks(conn, "done", task_id, run_id=run_id, summary=summary)
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
     # its own txn so the completion itself is already durable by the
@@ -2633,7 +2735,8 @@ def block_task(
                 summary=reason,
             )
         _append_event(conn, task_id, "blocked", {"reason": reason}, run_id=run_id)
-        return True
+    _maybe_fire_webhooks(conn, "blocked", task_id, run_id=run_id, summary=reason)
+    return True
 
 
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -3180,6 +3283,7 @@ def enforce_max_runtime(
     """
     import signal
     timed_out: list[str] = []
+    timed_out_run_ids: dict[str, int] = {}
     now = int(time.time())
     host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
 
@@ -3257,11 +3361,7 @@ def enforce_max_runtime(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )
                 timed_out.append(tid)
-        # Increment the unified failure counter. Outside the write_txn
-        # above because ``_record_task_failure`` opens its own. If the
-        # breaker trips, this flips the task ``ready → blocked`` and
-        # emits a ``gave_up`` event on top of the ``timed_out`` we
-        # already emitted.
+                timed_out_run_ids[tid] = run_id
         if cur.rowcount == 1:
             _record_task_failure(
                 conn, tid,
@@ -3271,6 +3371,8 @@ def enforce_max_runtime(
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed},
             )
+    for tid in timed_out:
+        _maybe_fire_webhooks(conn, "timed_out", tid, run_id=timed_out_run_ids.get(tid))
     return timed_out
 
 
@@ -3309,6 +3411,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     returning 0 without a terminal transition just loops forever.
     """
     crashed: list[str] = []
+    crashed_run_ids: dict[str, int] = {}
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
@@ -3381,10 +3484,13 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     run_id=run_id,
                 )
                 crashed.append(row["id"])
+                crashed_run_ids[row["id"]] = run_id
                 crash_details.append(
                     (row["id"], pid, row["claim_lock"],
                      protocol_violation, error_text)
                 )
+    for tid in crashed:
+        _maybe_fire_webhooks(conn, "crashed", tid, run_id=crashed_run_ids.get(tid))
     # Outside the main txn: increment the unified failure counter for
     # each crashed task. If the breaker trips, the task transitions
     # ready → blocked with a ``gave_up`` event on top of the ``crashed``
@@ -3567,6 +3673,8 @@ def _record_task_failure(
                     run_id=run_id,
                 )
             # Timeout/crash path's caller already emitted its own event.
+    if blocked:
+        _maybe_fire_webhooks(conn, "gave_up", task_id, run_id=run_id, summary=error[:500])
     return blocked
 
 
@@ -4562,6 +4670,198 @@ def rewind_notify_cursor(
             ),
         )
     return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Webhooks (per-board outbound HTTP notifications on terminal transitions)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Webhook secret encryption (Fernet, at-rest)
+# ---------------------------------------------------------------------------
+
+import base64
+
+_fernet_instance: Any = None
+
+
+def _webhook_key_path() -> Path:
+    return kanban_home() / ".kanban_webhook_key"
+
+
+def _webhook_fernet() -> Any:
+    """Return a lazily-initialized ``cryptography.fernet.Fernet``.
+
+    The key is stored at ``<kanban_home>/.kanban_webhook_key`` with
+    ``0o600`` permissions.  Generated on first use if absent.
+    """
+    global _fernet_instance
+    if _fernet_instance is not None:
+        return _fernet_instance
+    key_path = _webhook_key_path()
+    if key_path.exists():
+        key = key_path.read_text().strip()
+    else:
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key().decode("ascii")
+        key_path.write_text(key)
+        key_path.chmod(0o600)
+    from cryptography.fernet import Fernet
+    _fernet_instance = Fernet(key.encode("ascii"))
+    return _fernet_instance
+
+
+def _encrypt_webhook_secret(secret: str) -> str:
+    """Encrypt a raw webhook secret for at-rest storage."""
+    f = _webhook_fernet()
+    return f.encrypt(secret.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_webhook_secret(cipher_text: Optional[str]) -> Optional[str]:
+    """Decrypt a webhook secret from DB storage.
+
+    Falls back to returning the raw value if decryption fails
+    (back-compat for pre-encryption rows).
+    """
+    if not cipher_text:
+        return None
+    f = _webhook_fernet()
+    try:
+        return f.decrypt(cipher_text.encode("ascii")).decode("utf-8")
+    except Exception:
+        # Likely a plaintext secret from before encryption was added.
+        return cipher_text
+
+
+def _get_webhook_secret_by_id(conn: sqlite3.Connection, webhook_id: int) -> Optional[str]:
+    """Return the decrypted secret for a specific webhook id."""
+    row = conn.execute(
+        "SELECT secret FROM kanban_webhooks WHERE id = ?", (int(webhook_id),)
+    ).fetchone()
+    if row is None or not row["secret"]:
+        return None
+    return _decrypt_webhook_secret(row["secret"])
+
+
+VALID_WEBHOOK_EVENTS = {"done", "blocked", "crashed", "timed_out", "gave_up"}
+
+
+def _is_safe_webhook_url(url: str) -> tuple[bool, str]:
+    """Validate that ``url`` is a safe webhook target.
+
+    Returns ``(True, "")`` when the URL is acceptable, otherwise
+    ``(False, reason)``.  Blocks non-HTTP(S) schemes, localhost,
+    loopback, link-local, and private IP addresses.
+
+    Local URLs are permitted when the environment variable
+    ``HERMES_KANBAN_WEBHOOK_ALLOW_LOCAL`` is set (used in tests).
+    """
+    import ipaddress
+    import os
+    from urllib.parse import urlparse
+
+    allow_local = os.getenv("HERMES_KANBAN_WEBHOOK_ALLOW_LOCAL")
+
+    try:
+        parsed = urlparse(url)
+    except Exception as exc:
+        return False, f"Invalid URL: {exc}"
+
+    if parsed.scheme not in ("http", "https"):
+        return False, "URL scheme must be http or https"
+
+    hostname = parsed.hostname
+    if not hostname:
+        return False, "URL must have a valid hostname"
+
+    if not allow_local:
+        hostname_lo = hostname.lower()
+        if hostname_lo in ("localhost", "127.0.0.1", "::1"):
+            return False, "localhost URLs are not allowed"
+
+        try:
+            ip = ipaddress.ip_address(hostname_lo)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                return False, "Private/link-local IP addresses are not allowed"
+        except ValueError:
+            pass  # hostname is not an IP, that's fine
+
+    return True, ""
+
+
+def add_webhook(
+    conn: sqlite3.Connection,
+    url: str,
+    events: Optional[list[str]] = None,
+    secret: Optional[str] = None,
+) -> int:
+    """Register a new webhook. Returns the webhook id."""
+    ok, reason = _is_safe_webhook_url(url)
+    if not ok:
+        raise ValueError(f"Invalid webhook URL: {reason}")
+    now = int(time.time())
+    if events is None:
+        events = ["done", "blocked", "crashed", "timed_out", "gave_up"]
+    ev_str = ",".join(events)
+    encrypted_secret = _encrypt_webhook_secret(secret) if secret else None
+    with write_txn(conn):
+        cur = conn.execute(
+            "INSERT INTO kanban_webhooks (url, events, secret, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (url, ev_str, encrypted_secret, now),
+        )
+    return int(cur.lastrowid or 0)
+
+
+def list_webhooks(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, url, events, secret, created_at FROM kanban_webhooks "
+        "ORDER BY created_at ASC"
+    ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        out.append({
+            "id": r["id"],
+            "url": r["url"],
+            "events": (r["events"] or "").split(","),
+            "secret": bool(r["secret"]),
+            "created_at": r["created_at"],
+        })
+    return out
+
+
+def remove_webhook(conn: sqlite3.Connection, webhook_id: int) -> bool:
+    with write_txn(conn):
+        cur = conn.execute(
+            "DELETE FROM kanban_webhooks WHERE id = ?", (int(webhook_id),)
+        )
+    return cur.rowcount > 0
+
+
+def get_webhooks_for_event(
+    conn: sqlite3.Connection, event: str,
+) -> list[dict]:
+    """Return webhooks that subscribe to ``event``.
+
+    Each row is a dict with ``id``, ``url``, ``secret`` (decrypted raw
+    string, or ``None`` if no secret).
+    """
+    rows = conn.execute(
+        "SELECT id, url, events, secret FROM kanban_webhooks WHERE events LIKE '%' || ? || '%'",
+        (event,),
+    ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        evs = {e.strip() for e in (r["events"] or "").split(",")}
+        if event in evs:
+            raw_secret = r["secret"]
+            secret = _decrypt_webhook_secret(raw_secret) if raw_secret else None
+            out.append({
+                "id": r["id"],
+                "url": r["url"],
+                "secret": secret,
+            })
+    return out
 
 
 # ---------------------------------------------------------------------------
