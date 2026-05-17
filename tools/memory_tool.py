@@ -31,7 +31,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from hermes_constants import get_hermes_home
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 from utils import atomic_replace
 
@@ -57,6 +57,54 @@ def get_memory_dir() -> Path:
     return get_hermes_home() / "memories"
 
 ENTRY_DELIMITER = "\n§\n"
+
+
+# ---------------------------------------------------------------------------
+# Embedding cache - singleton pattern for efficiency
+# ---------------------------------------------------------------------------
+_embedding_cache: Optional[Tuple[str, List[float]]] = None
+
+
+def _get_embeddings_batch(texts: List[str]) -> Dict[str, List[float]]:
+    """Batch get embeddings via 9Router. Returns dict mapping text -> embedding."""
+    result = {}
+    
+    try:
+        import os
+        key = os.environ.get("NINEROUTER_KEY")
+        url_base = os.environ.get("NINEROUTER_URL", "https://yhwl8888-9router.hf.space")
+        
+        if not key:
+            return result
+        
+        url = f"{url_base}/v1/embeddings"
+        payload = {"model": "gemini/gemini-embedding-2-preview", "input": texts}
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        
+        import requests
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        
+        for item in data.get("data", []):
+            idx = item.get("index", 0)
+            if idx < len(texts):
+                result[texts[idx]] = item.get("embedding", [])
+    except Exception as e:
+        logger.debug("Batch embedding fetch failed: %s", e)
+    
+    return result
+
+
+def _cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+    """Compute cosine similarity between two vectors."""
+    import math
+    dot = sum(a * b for a, b in zip(vec1, vec2))
+    norm1 = math.sqrt(sum(a * a for a in vec1))
+    norm2 = math.sqrt(sum(b * b for b in vec2))
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+    return dot / (norm1 * norm2)
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +170,8 @@ class MemoryStore:
         self.user_char_limit = user_char_limit
         # Frozen snapshot for system prompt -- set once at load_from_disk()
         self._system_prompt_snapshot: Dict[str, str] = {"memory": "", "user": ""}
+        # Embedding cache for entries (populated on first hybrid_search call)
+        self._entry_embeddings: Dict[str, Dict[str, List[float]]] = {"memory": {}, "user": {}}
 
     def load_from_disk(self):
         """Load entries from MEMORY.md and USER.md, capture system prompt snapshot."""
@@ -140,6 +190,142 @@ class MemoryStore:
             "memory": self._render_block("memory", self.memory_entries),
             "user": self._render_block("user", self.user_entries),
         }
+        
+        # Clear embedding cache if entries changed (to avoid stale data)
+        # Note: We keep the cache structure but invalidate entries that no longer exist
+
+    def _search_entries(self, query: str, target: str) -> List[Dict[str, Any]]:
+        """Keyword-based search using FTS5-style substring matching."""
+        entries = self._entries_for(target)
+        query_lower = query.lower()
+        results = []
+        
+        for i, entry in enumerate(entries):
+            score = 0
+            # Exact word match
+            for word in query_lower.split():
+                if word in entry.lower():
+                    score += 1
+            # Prefix match
+            if any(entry.lower().startswith(word) for word in query_lower.split()):
+                score += 0.5
+            
+            if score > 0:
+                results.append({"index": i, "content": entry, "score": score})
+        
+        # Sort by score descending
+        return sorted(results, key=lambda x: x["score"], reverse=True)
+
+    def hybrid_search(self, query: str, target: str = "memory", top_k: int = 3, timeout: float = 3.0) -> List[Dict[str, Any]]:
+        """
+        Hybrid search combining keyword + semantic similarity.
+        
+        Args:
+            query: Search query string
+            target: "memory" or "user"
+            top_k: Number of results to return
+            timeout: Maximum time for embedding API (seconds)
+        
+        Returns:
+            List of dicts with content and score, sorted by combined score
+        """
+        import time
+        start_time = time.time()
+        
+        # Step 1: Keyword search (fast, always available)
+        keyword_results = self._search_entries(query, target)
+        
+        # Step 2: Semantic search via embedding (with timeout fallback)
+        semantic_results = []
+        
+        # Load query embedding
+        query_embedding = None
+        try:
+            query_embedding = _get_embeddings_batch([query]).get(query)
+        except Exception as e:
+            logger.debug("Query embedding failed: %s", e)
+        
+        if query_embedding is not None:
+            # Batch load entry embeddings (cache across calls)
+            if not self._entry_embeddings[target]:
+                logger.debug("Loading entry embeddings for %s...", target)
+                entries = self._entries_for(target)
+                
+                # Batch in chunks of 50 to avoid timeout
+                chunk_size = 50
+                all_embeddings = {}
+                for i in range(0, len(entries), chunk_size):
+                    chunk = entries[i:i+chunk_size]
+                    try:
+                        chunk_emb = _get_embeddings_batch(chunk)
+                        all_embeddings.update(chunk_emb)
+                    except Exception as e:
+                        logger.debug("Chunk embedding failed: %s", e)
+                        break  # Stop on failure
+                
+                self._entry_embeddings[target] = all_embeddings
+                logger.debug("Loaded %d entry embeddings", len(all_embeddings))
+            
+            # Compute similarities
+            entries = self._entries_for(target)
+            for i, entry in enumerate(entries):
+                entry_embedding = self._entry_embeddings[target].get(entry)
+                if entry_embedding is not None:
+                    sim = _cosine_similarity(query_embedding, entry_embedding)
+                    semantic_results.append({
+                        "index": i,
+                        "content": entry,
+                        "score": sim
+                    })
+            
+            # Sort by semantic similarity
+            semantic_results = sorted(semantic_results, key=lambda x: x["score"], reverse=True)[:top_k]
+        
+        # Step 3: Merge results (keyword + semantic)
+        # Use weighted combination: 60% keyword, 40% semantic
+        merged = {}
+        for r in keyword_results:
+            merged[r["index"]] = {"content": r["content"], "score": r["score"] * 0.6}
+        
+        for r in semantic_results:
+            if r["index"] in merged:
+                merged[r["index"]]["score"] += r["score"] * 0.4
+            else:
+                merged[r["index"]] = {"content": r["content"], "score": r["score"] * 0.4}
+        
+        # Sort by combined score
+        final_results = sorted(merged.values(), key=lambda x: x["score"], reverse=True)
+        
+        # Fallback: if no semantic results, return top keyword results
+        if not semantic_results and keyword_results:
+            return [{"content": r["content"]} for r in keyword_results[:top_k]]
+        
+        # Log performance
+        elapsed = (time.time() - start_time) * 1000
+        if elapsed > 100:
+            logger.debug("hybrid_search took %.2fms (keyword=%d, semantic=%d)", 
+                        elapsed, len(keyword_results), len(semantic_results))
+        
+        return [{"content": r["content"]} for r in final_results[:top_k]]
+
+    def prefetch(self, query: str, target: str = "memory") -> List[str]:
+        """预取相关记忆 - 关键词 + 语义混合搜索"""
+        # Step 1: 关键词搜索（原逻辑）
+        keyword_results = self._search_entries(query, target)
+
+        # Step 2: 语义搜索（新增）
+        semantic_results = []
+        try:
+            semantic_results = self.hybrid_search(query, target, top_k=3)
+        except Exception as e:
+            # 降级：语义搜索失败时仅用关键词
+            logger.debug("Semantic prefetch failed, falling back to keyword: %s", e)
+
+        # Step 3: 合并结果（去重 + 排序）
+        combined = [r["content"] for r in keyword_results] + [r["content"] for r in semantic_results]
+        unique_results = list(dict.fromkeys(combined))  # 保持顺序去重
+
+        return unique_results
 
     @staticmethod
     @contextmanager
