@@ -17,6 +17,47 @@ function FieldHint({ schema, schemaKey }: { schema: Record<string, unknown>; sch
   );
 }
 
+
+/**
+ * Serialize a single list item for display. Primitive values are stringified
+ * directly; objects/arrays are JSON-encoded so they round-trip correctly
+ * instead of rendering as "[object Object]".
+ */
+function serializeListItem(item: unknown): string {
+  if (typeof item === "object" && item !== null) {
+    return JSON.stringify(item);
+  }
+  return String(item);
+}
+
+/**
+ * Split a user-edited list string on commas that are NOT inside JSON
+ * objects/arrays, then attempt to parse each token back to its original type.
+ *
+ * JSON.parse is intentionally restricted to tokens that start with `{` or `[`
+ * — i.e. structured items. Primitive-looking tokens (numbers, `true`,
+ * `null`, bare strings) are kept verbatim as strings so that pre-existing
+ * string-list fields (e.g. `enabled_toolsets: ["web", "terminal"]`) are not
+ * silently coerced into other types and corrupt unrelated config.
+ */
+function parseListInput(raw: string): unknown[] {
+  const tokens = raw.split(/,(?![^{\[]*[}\]])/g);
+  return tokens
+    .map((s) => {
+      const t = s.trim();
+      if (!t) return undefined;
+      if (t.startsWith("{") || t.startsWith("[")) {
+        try {
+          return JSON.parse(t);
+        } catch {
+          return t;
+        }
+      }
+      return t;
+    })
+    .filter((v) => v !== undefined && v !== "");
+}
+
 export function AutoField({
   schemaKey,
   schema,
@@ -99,15 +140,8 @@ export function AutoField({
         <Label className="text-sm">{label}</Label>
         <FieldHint schema={schema} schemaKey={schemaKey} />
         <Input
-          value={Array.isArray(value) ? value.join(", ") : String(value ?? "")}
-          onChange={(e) =>
-            onChange(
-              e.target.value
-                .split(",")
-                .map((s) => s.trim())
-                .filter(Boolean),
-            )
-          }
+          value={Array.isArray(value) ? value.map(serializeListItem).join(", ") : String(value ?? "")}
+          onChange={(e) => onChange(parseListInput(e.target.value))}
           placeholder="comma-separated values"
         />
       </div>
