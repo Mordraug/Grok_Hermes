@@ -389,6 +389,33 @@ Set this to `true` in busy workspaces where Slack's default "the bot remembers t
 Slack supports both patterns: `@mention` required to start a conversation by default, but you can opt specific channels out via `SLACK_FREE_RESPONSE_CHANNELS` (comma-separated channel IDs) or `slack.free_response_channels` in `config.yaml`. Once the bot has an active session in a thread, subsequent thread replies do not require a mention. In DMs the bot always responds without needing a mention.
 :::
 
+### Bot-to-Bot Messaging
+
+By default Hermes ignores messages sent by other bots. Enable bot-to-bot messaging when you want Hermes to participate in A2A orchestration or receive notifications from other bots in the same channel or thread.
+
+```bash
+SLACK_ALLOW_BOTS=mentions   # default: none
+```
+
+| Value | Behavior |
+|-------|----------|
+| `none` | Ignore all messages from other bots (default). |
+| `mentions` | Accept only when the peer bot @mentions Hermes. |
+| `all` | Accept every peer bot message. |
+
+Also configurable as `platforms.slack.extra.allow_bots` in `config.yaml`:
+
+```yaml
+platforms:
+  slack:
+    extra:
+      allow_bots: "mentions"
+```
+
+When both are set, `config.yaml` takes precedence over the environment variable (the env var is only consulted if `allow_bots` is missing or empty in config).
+
+Hermes never replies to its own messages regardless of this setting — the adapter compares the message sender against the bot's resolved user ID and drops self-originated traffic before further processing. Peer bots do not need to be added to `SLACK_ALLOWED_USERS`; that allowlist applies to human senders only.
+
 ### Unauthorized User Handling
 
 ```yaml
@@ -436,6 +463,7 @@ platforms:
     extra:
       reply_in_thread: true
       reply_broadcast: false
+      allow_bots: "none"        # "none" | "mentions" | "all"
 ```
 
 ---
