@@ -32,6 +32,7 @@ import { usePageHeader } from "@/contexts/usePageHeader";
 import { useI18n } from "@/i18n";
 import { PluginSlot } from "@/plugins";
 import { ModelPickerDialog } from "@/components/ModelPickerDialog";
+import { Tabs, TabsList, TabsTrigger } from "@nous-research/ui/ui/components/tabs";
 
 const PERIODS = [
   { label: "7d", days: 7 },
@@ -477,7 +478,8 @@ function ModelCard({
 
 type PickerTarget =
   | { kind: "main" }
-  | { kind: "aux"; task: string };
+  | { kind: "aux"; task: string }
+  | { kind: "fallback" };
 
 function AuxiliaryTasksModal({
   aux,
@@ -630,136 +632,6 @@ function AuxiliaryTasksModal({
   );
 }
 
-function ModelSettingsPanel({
-  aux,
-  refreshKey,
-  onSaved,
-}: {
-  aux: AuxiliaryModelsResponse | null;
-  refreshKey: number;
-  onSaved(): void;
-}) {
-  const [auxModalOpen, setAuxModalOpen] = useState(false);
-  const [picker, setPicker] = useState<PickerTarget | null>(null);
-
-  const mainProv = aux?.main.provider ?? "";
-  const mainModel = aux?.main.model ?? "";
-
-  const applyAssignment = async ({
-    scope,
-    task,
-    provider,
-    model,
-  }: {
-    scope: "main" | "auxiliary";
-    task: string;
-    provider: string;
-    model: string;
-  }) => {
-    await api.setModelAssignment({ scope, task, provider, model });
-    onSaved();
-  };
-
-  // Count how many aux tasks have overrides
-  const auxOverrideCount = aux?.tasks.filter(
-    (a) => a.provider && a.provider !== "auto",
-  ).length ?? 0;
-
-  return (
-    <Card>
-      <CardHeader className="pb-3">
-        <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Settings2 className="h-4 w-4 text-muted-foreground" />
-            <CardTitle className="text-sm">Model Settings</CardTitle>
-            <span className="text-[10px] text-muted-foreground">
-              applies to new sessions
-            </span>
-          </div>
-        </div>
-      </CardHeader>
-
-      <CardContent className="space-y-3 pt-3">
-        {/* Main row */}
-        <div className="flex items-center justify-between gap-3 bg-muted/20 border border-border/50 px-3 py-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 mb-0.5">
-              <Star className="h-3 w-3 text-primary" />
-              <span className="text-xs font-medium uppercase tracking-wider">
-                Main model
-              </span>
-            </div>
-            <div className="text-xs font-mono text-muted-foreground truncate">
-              {mainProv || "(unset)"}
-              {mainProv && mainModel && " · "}
-              {mainModel || "(unset)"}
-            </div>
-          </div>
-          <Button
-            size="sm"
-            onClick={() => setPicker({ kind: "main" })}
-            className="text-xs"
-          >
-            Change
-          </Button>
-        </div>
-
-        {/* Auxiliary tasks summary + open modal */}
-        <div className="flex items-center justify-between gap-3 bg-muted/20 border border-border/50 px-3 py-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 mb-0.5">
-              <Cpu className="h-3 w-3 text-muted-foreground" />
-              <span className="text-xs font-medium uppercase tracking-wider">
-                Auxiliary tasks
-              </span>
-            </div>
-            <div className="text-xs font-mono text-muted-foreground truncate">
-              {auxOverrideCount > 0
-                ? `${auxOverrideCount} override${auxOverrideCount > 1 ? "s" : ""} · ${AUX_TASKS.length - auxOverrideCount} auto`
-                : `${AUX_TASKS.length} tasks · all auto`}
-            </div>
-          </div>
-          <Button
-            size="sm"
-            outlined
-            onClick={() => setAuxModalOpen(true)}
-            className="text-xs"
-          >
-            Configure
-          </Button>
-        </div>
-
-        {picker && (
-          <ModelPickerDialog
-            key={`picker-${refreshKey}`}
-            loader={api.getModelOptions}
-            alwaysGlobal
-            title="Set Main Model"
-            onApply={async ({ provider, model }) => {
-              await applyAssignment({
-                scope: "main",
-                task: "",
-                provider,
-                model,
-              });
-            }}
-            onClose={() => setPicker(null)}
-          />
-        )}
-
-        {auxModalOpen && (
-          <AuxiliaryTasksModal
-            aux={aux}
-            refreshKey={refreshKey}
-            onSaved={onSaved}
-            onClose={() => setAuxModalOpen(false)}
-          />
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
 /* ──────────────────────────────────────────────────────────────────── */
 /*  Page                                                                */
 /* ──────────────────────────────────────────────────────────────────── */
@@ -777,6 +649,90 @@ export default function ModelsPage() {
   const [showTokens, setShowTokens] = useState(false);
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
+
+  // Settings panel state (inlined from old ModelSettingsPanel)
+  const [auxModalOpen, setAuxModalOpen] = useState(false);
+  const [picker, setPicker] = useState<PickerTarget | null>(null);
+  const [fallbacks, setFallbacks] = useState<
+    { provider: string; model: string; base_url?: string }[]
+  >([]);
+  const [fallbackLoading, setFallbackLoading] = useState(false);
+  const [fallbackBusy, setFallbackBusy] = useState(false);
+  const [fallbackError, setFallbackError] = useState<string | null>(null);
+  const [pickerFallback, setPickerFallback] = useState<PickerTarget | null>(
+    null,
+  );
+
+  // Load fallback chain on mount
+  useEffect(() => {
+    setFallbackLoading(true);
+    api
+      .getConfiguredModels()
+      .then((cfg) => {
+        setFallbacks(cfg.fallbacks);
+      })
+      .catch(() => {})
+      .finally(() => setFallbackLoading(false));
+  }, []);
+
+  const mainProv = aux?.main.provider ?? "";
+  const mainModel = aux?.main.model ?? "";
+
+  const applyAssignment = async ({
+    scope,
+    task,
+    provider,
+    model,
+  }: {
+    scope: "main" | "auxiliary";
+    task: string;
+    provider: string;
+    model: string;
+  }) => {
+    await api.setModelAssignment({ scope, task, provider, model });
+    setSaveKey((k) => k + 1);
+  };
+
+  const auxOverrideCount = aux?.tasks.filter(
+    (a) => a.provider && a.provider !== "auto",
+  ).length ?? 0;
+
+  const moveFallback = (from: number, to: number) => {
+    setFallbacks((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      return next;
+    });
+  };
+
+  const addFallback = async ({
+    provider,
+    model,
+  }: {
+    provider: string;
+    model: string;
+  }) => {
+    setFallbacks((prev) => [...prev, { provider, model }]);
+    setPickerFallback(null);
+  };
+
+  const removeFallback = (idx: number) => {
+    setFallbacks((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const saveFallbacks = async () => {
+    setFallbackBusy(true);
+    setFallbackError(null);
+    try {
+      await api.setFallbackChain(fallbacks);
+      setSaveKey((k) => k + 1);
+    } catch (e) {
+      setFallbackError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFallbackBusy(false);
+    }
+  };
 
   useEffect(() => {
     api
@@ -867,120 +823,439 @@ export default function ModelsPage() {
     <div className="flex flex-col gap-6">
       <PluginSlot name="models:top" />
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        <ModelSettingsPanel
-          aux={aux}
-          refreshKey={saveKey}
-          onSaved={onAssigned}
-        />
+      <Tabs defaultValue="settings">
+        {(activeTab, setActiveTab) => (
+          <>
+            <TabsList className="mb-2">
+              <TabsTrigger
+                value="settings"
+                active={activeTab === "settings"}
+                onClick={() => setActiveTab("settings")}
+              >
+                Settings
+              </TabsTrigger>
+              <TabsTrigger
+                value="used-models"
+                active={activeTab === "used-models"}
+                onClick={() => setActiveTab("used-models")}
+              >
+                Used Models
+              </TabsTrigger>
+            </TabsList>
 
-        {data && (
-          <Card>
-            <CardContent className="py-6">
-              <Stats
-                items={
-                  showTokens
-                    ? [
-                        {
-                          label: t.models.modelsUsed,
-                          value: String(data.totals.distinct_models),
-                        },
-                        {
-                          label: t.analytics.totalTokens,
-                          value: formatTokens(
-                            data.totals.total_input + data.totals.total_output,
-                          ),
-                        },
-                        {
-                          label: t.analytics.input,
-                          value: formatTokens(data.totals.total_input),
-                        },
-                        {
-                          label: t.analytics.output,
-                          value: formatTokens(data.totals.total_output),
-                        },
-                        {
-                          label: t.models.estimatedCost,
-                          value: formatCost(data.totals.total_estimated_cost),
-                        },
-                        {
-                          label: t.analytics.totalSessions,
-                          value: String(data.totals.total_sessions),
-                        },
-                      ]
-                    : [
-                        {
-                          label: t.models.modelsUsed,
-                          value: String(data.totals.distinct_models),
-                        },
-                        {
-                          label: t.analytics.totalSessions,
-                          value: String(data.totals.total_sessions),
-                        },
-                      ]
-                }
-              />
-              {!showTokens && (
-                <p className="mt-4 text-[10px] text-muted-foreground/70 leading-relaxed">
-                  Token & cost analytics are hidden because the local counts
-                  exclude auxiliary calls (compression, vision, web extract,
-                  …) and provider retries, so they diverge from your provider
-                  bill. Enable{" "}
-                  <span className="font-mono">dashboard.show_token_analytics</span>{" "}
-                  in <a href="/config" className="underline">Config</a> to
-                  show the local debug estimate anyway.
-                </p>
-              )}
-            </CardContent>
-          </Card>
-        )}
-      </div>
+            {activeTab === "settings" && (
+              <div className="grid gap-6 lg:grid-cols-2">
+                <Tabs defaultValue="main-model">
+                  {(_active, setInner) => (
+                    <>
+                      <TabsList className="mb-2">
+                        <TabsTrigger
+                          value="main-model"
+                          active={_active === "main-model"}
+                          onClick={() => setInner("main-model")}
+                        >
+                          Main Model
+                        </TabsTrigger>
+                        <TabsTrigger
+                          value="fallback-chain"
+                          active={_active === "fallback-chain"}
+                          onClick={() => setInner("fallback-chain")}
+                        >
+                          Fallback Chain
+                        </TabsTrigger>
+                        <TabsTrigger
+                          value="auxiliary-tasks"
+                          active={_active === "auxiliary-tasks"}
+                          onClick={() => setInner("auxiliary-tasks")}
+                        >
+                          Auxiliary Tasks
+                        </TabsTrigger>
+                      </TabsList>
 
-      {loading && !data && (
-        <div className="flex items-center justify-center py-24">
-          <Spinner className="text-2xl text-primary" />
-        </div>
-      )}
+                      {(_active === "main-model") && (
+                        <Card>
+                          <CardHeader className="pb-3">
+                            <div className="flex items-center justify-between gap-3 flex-wrap">
+                              <div className="flex items-center gap-2">
+                                <Settings2 className="h-4 w-4 text-muted-foreground" />
+                                <CardTitle className="text-sm">Main Model</CardTitle>
+                                <span className="text-[10px] text-muted-foreground">
+                                  primary model for new sessions
+                                </span>
+                              </div>
+                            </div>
+                          </CardHeader>
+                          <CardContent className="space-y-3 pt-3">
+                            <div className="flex items-center justify-between gap-3 bg-muted/20 border border-border/50 px-3 py-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 mb-0.5">
+                                  <Star className="h-3 w-3 text-primary" />
+                                  <span className="text-xs font-medium uppercase tracking-wider">
+                                    Main model
+                                  </span>
+                                </div>
+                                <div className="text-xs font-mono text-muted-foreground truncate">
+                                  {mainProv || "(unset)"}
+                                  {mainProv && mainModel && " · "}
+                                  {mainModel || "(unset)"}
+                                </div>
+                              </div>
+                              <Button
+                                size="sm"
+                                onClick={() => setPicker({ kind: "main" })}
+                                className="text-xs"
+                              >
+                                Change
+                              </Button>
+                            </div>
+                            {picker && (
+                              <ModelPickerDialog
+                                key={`picker-${saveKey}`}
+                                loader={api.getModelOptions}
+                                alwaysGlobal
+                                title="Set Main Model"
+                                onApply={async ({ provider, model }) => {
+                                  await applyAssignment({
+                                    scope: "main",
+                                    task: "",
+                                    provider,
+                                    model,
+                                  });
+                                }}
+                                onClose={() => setPicker(null)}
+                              />
+                            )}
+                          </CardContent>
+                        </Card>
+                      )}
 
-      {error && (
-        <Card>
-          <CardContent className="py-6">
-            <p className="text-sm text-destructive text-center">{error}</p>
-          </CardContent>
-        </Card>
-      )}
+                      {(_active === "fallback-chain") && (
+                        <Card>
+                          <CardHeader className="pb-3">
+                            <div className="flex items-center justify-between gap-3 flex-wrap">
+                              <div className="flex items-center gap-2">
+                                <Settings2 className="h-4 w-4 text-muted-foreground" />
+                                <CardTitle className="text-sm">Fallback Chain</CardTitle>
+                                <span className="text-[10px] text-muted-foreground">
+                                  providers tried in order when main fails
+                                </span>
+                              </div>
+                            </div>
+                          </CardHeader>
+                          <CardContent className="space-y-3 pt-3">
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-2">
+                                <RefreshCw className="h-3 w-3 text-muted-foreground" />
+                                <span className="text-xs font-medium uppercase tracking-wider">
+                                  Fallback chain
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  size="sm"
+                                  outlined
+                                  onClick={() => setPickerFallback({ kind: "fallback" })}
+                                  disabled={fallbackBusy}
+                                  className="text-xs"
+                                  data-testid="fallback-add-button"
+                                >
+                                  Add
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  outlined
+                                  onClick={saveFallbacks}
+                                  disabled={fallbackBusy}
+                                  className="text-xs"
+                                  data-testid="fallback-save-button"
+                                  prefix={fallbackBusy ? <Spinner /> : null}
+                                >
+                                  Save
+                                </Button>
+                              </div>
+                            </div>
 
-      {data && (
-        <>
-          {data.models.length > 0 ? (
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {data.models.map((m, i) => (
-                <ModelCard
-                  key={`${m.model}:${m.provider}`}
-                  entry={m}
-                  rank={i + 1}
-                  main={aux?.main ?? null}
-                  aux={aux?.tasks ?? []}
-                  onAssigned={onAssigned}
-                  showTokens={showTokens}
-                />
-              ))}
-            </div>
-          ) : (
-            <Card>
-              <CardContent className="py-12">
-                <div className="flex flex-col items-center text-muted-foreground">
-                  <Cpu className="h-8 w-8 mb-3 opacity-40" />
-                  <p className="text-sm font-medium">{t.models.noModelsData}</p>
-                  <p className="text-xs mt-1 text-muted-foreground/60">
-                    {t.models.startSession}
-                  </p>
+                            {fallbackLoading && (
+                              <div className="flex items-center justify-center py-4">
+                                <Spinner className="text-xs text-muted-foreground" />
+                              </div>
+                            )}
+
+                            {!fallbackLoading && fallbacks.length === 0 && (
+                              <div className="text-[10px] text-muted-foreground/60 italic py-2">
+                                No fallback providers configured. Add one to continue when the
+                                main model fails.
+                              </div>
+                            )}
+
+                            {!fallbackLoading && fallbacks.length > 0 && (
+                              <div className="space-y-1">
+                                {fallbacks.map((fb, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="flex items-center gap-2 bg-muted/30 border border-border/50 px-2 py-1.5 rounded"
+                                    data-testid={`fallback-item-${idx}`}
+                                  >
+                                    <span className="text-[10px] text-muted-foreground/50 w-4">
+                                      {idx + 1}
+                                    </span>
+                                    <span className="text-xs font-mono flex-1 truncate">
+                                      {fb.provider} · {fb.model}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => idx > 0 && moveFallback(idx, idx - 1)}
+                                      className="text-[10px] p-0.5 hover:text-primary disabled:opacity-30 disabled:cursor-not-allowed"
+                                      aria-label="Move up"
+                                      data-testid={`fallback-move-up-${idx}`}
+                                    >
+                                      ↑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === fallbacks.length - 1}
+                                      onClick={() =>
+                                        idx < fallbacks.length - 1 &&
+                                        moveFallback(idx, idx + 1)
+                                      }
+                                      className="text-[10px] p-0.5 hover:text-primary disabled:opacity-30 disabled:cursor-not-allowed"
+                                      aria-label="Move down"
+                                      data-testid={`fallback-move-down-${idx}`}
+                                    >
+                                      ↓
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => removeFallback(idx)}
+                                      className="text-[10px] p-0.5 hover:text-destructive"
+                                      aria-label="Remove"
+                                      data-testid={`fallback-remove-${idx}`}
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {fallbackError && (
+                              <div className="text-[10px] text-destructive" data-testid="fallback-error">
+                                {fallbackError}
+                              </div>
+                            )}
+
+                            {pickerFallback && (
+                              <ModelPickerDialog
+                                key={`picker-fallback-${saveKey}`}
+                                loader={api.getModelOptions}
+                                alwaysGlobal
+                                title="Add Fallback Provider"
+                                onApply={async ({ provider, model }) => {
+                                  addFallback({ provider, model });
+                                }}
+                                onClose={() => setPickerFallback(null)}
+                              />
+                            )}
+                          </CardContent>
+                        </Card>
+                      )}
+
+                      {(_active === "auxiliary-tasks") && (
+                        <>
+                          <Card>
+                            <CardHeader className="pb-3">
+                              <div className="flex items-center justify-between gap-3 flex-wrap">
+                                <div className="flex items-center gap-2">
+                                  <Settings2 className="h-4 w-4 text-muted-foreground" />
+                                  <CardTitle className="text-sm">Auxiliary Tasks</CardTitle>
+                                  <span className="text-[10px] text-muted-foreground">
+                                    side-jobs: vision, compression, search, …
+                                  </span>
+                                </div>
+                              </div>
+                            </CardHeader>
+                            <CardContent className="space-y-3 pt-3">
+                              <div className="flex items-center justify-between gap-3 bg-muted/20 border border-border/50 px-3 py-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2 mb-0.5">
+                                    <Cpu className="h-3 w-3 text-muted-foreground" />
+                                    <span className="text-xs font-medium uppercase tracking-wider">
+                                      Auxiliary tasks
+                                    </span>
+                                  </div>
+                                  <div className="text-xs font-mono text-muted-foreground truncate">
+                                    {auxOverrideCount > 0
+                                      ? `${auxOverrideCount} override${auxOverrideCount > 1 ? "s" : ""} · ${AUX_TASKS.length - auxOverrideCount} auto`
+                                      : `${AUX_TASKS.length} tasks · all auto`}
+                                  </div>
+                                </div>
+                                <Button
+                                  size="sm"
+                                  outlined
+                                  onClick={() => setAuxModalOpen(true)}
+                                  className="text-xs"
+                                >
+                                  Configure
+                                </Button>
+                              </div>
+                            </CardContent>
+                          </Card>
+                          {auxModalOpen && (
+                            <AuxiliaryTasksModal
+                              aux={aux}
+                              refreshKey={saveKey}
+                              onSaved={onAssigned}
+                              onClose={() => setAuxModalOpen(false)}
+                            />
+                          )}
+                        </>
+                      )}
+                    </>
+                  )}
+                </Tabs>
+
+                {data && (
+                  <Card>
+                    <CardContent className="py-6">
+                      <Stats
+                        items={
+                          showTokens
+                            ? [
+                                {
+                                  label: t.models.modelsUsed,
+                                  value: String(data.totals.distinct_models),
+                                },
+                                {
+                                  label: t.analytics.totalTokens,
+                                  value: formatTokens(
+                                    data.totals.total_input + data.totals.total_output,
+                                  ),
+                                },
+                                {
+                                  label: t.analytics.input,
+                                  value: formatTokens(data.totals.total_input),
+                                },
+                                {
+                                  label: t.analytics.output,
+                                  value: formatTokens(data.totals.total_output),
+                                },
+                                {
+                                  label: t.models.estimatedCost,
+                                  value: formatCost(data.totals.total_estimated_cost),
+                                },
+                                {
+                                  label: t.analytics.totalSessions,
+                                  value: String(data.totals.total_sessions),
+                                },
+                              ]
+                            : [
+                                {
+                                  label: t.models.modelsUsed,
+                                  value: String(data.totals.distinct_models),
+                                },
+                                {
+                                  label: t.analytics.totalSessions,
+                                  value: String(data.totals.total_sessions),
+                                },
+                              ]
+                        }
+                      />
+                      {!showTokens && (
+                        <p className="mt-4 text-[10px] text-muted-foreground/70 leading-relaxed">
+                          Token &amp; cost analytics are hidden because the local counts
+                          exclude auxiliary calls (compression, vision, web extract,
+                          …) and provider retries, so they diverge from your provider
+                          bill. Enable{" "}
+                          <span className="font-mono">dashboard.show_token_analytics</span>{" "}
+                          in <a href="/config" className="underline">Config</a> to
+                          show the local debug estimate anyway.
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
+              </div>
+            )}
+
+            {activeTab === "used-models" && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {PERIODS.map((p) => (
+                      <Button
+                        key={p.label}
+                        type="button"
+                        size="sm"
+                        outlined={days !== p.days}
+                        onClick={() => setDays(p.days)}
+                      >
+                        {p.label}
+                      </Button>
+                    ))}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    outlined
+                    onClick={load}
+                    disabled={loading}
+                    prefix={loading ? <Spinner /> : <RefreshCw />}
+                  >
+                    {t.common.refresh}
+                  </Button>
                 </div>
-              </CardContent>
-            </Card>
-          )}
-        </>
-      )}
+
+                {loading && !data && (
+                  <div className="flex items-center justify-center py-24">
+                    <Spinner className="text-2xl text-primary" />
+                  </div>
+                )}
+
+                {error && (
+                  <Card>
+                    <CardContent className="py-6">
+                      <p className="text-sm text-destructive text-center">{error}</p>
+                    </CardContent>
+                  </Card>
+                )}
+
+                {data && (
+                  <>
+                    {data.models.length > 0 ? (
+                      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        {data.models.map((m, i) => (
+                          <ModelCard
+                            key={`${m.model}:${m.provider}`}
+                            entry={m}
+                            rank={i + 1}
+                            main={aux?.main ?? null}
+                            aux={aux?.tasks ?? []}
+                            onAssigned={onAssigned}
+                            showTokens={showTokens}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <Card>
+                        <CardContent className="py-12">
+                          <div className="flex flex-col items-center text-muted-foreground">
+                            <Cpu className="h-8 w-8 mb-3 opacity-40" />
+                            <p className="text-sm font-medium">{t.models.noModelsData}</p>
+                            <p className="text-xs mt-1 text-muted-foreground/60">
+                              {t.models.startSession}
+                            </p>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </>
+        )}
+      </Tabs>
 
       <PluginSlot name="models:bottom" />
     </div>
